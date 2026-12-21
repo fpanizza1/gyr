@@ -5635,7 +5635,7 @@ fn appearance_section(s: &State, k: &Kit) -> El {
         for (i, (color, _)) in ICONS.iter().enumerate() {
             let selected = i == icon_picked;
             let color_name = *color;
-            let border_color = if selected { c.accent } else { c.border_base };
+            let border_color = if selected { c.text_base } else { c.border_base };
             let border_w = if selected { 2.0 } else { 1.0 };
             let item = el()
                 .key(format!("app-icon-{color_name}"))
@@ -5643,7 +5643,7 @@ fn appearance_section(s: &State, k: &Kit) -> El {
                 .radius(14.0)
                 .border(border_w, border_color)
                 .cursor(rune::Cursor::Pointer)
-                .on_click(move |s: &mut State, _ev, _tx| {
+                .on_press(move |s: &mut State| {
                     s.cfg.app_icon = color_name.to_owned();
                     config::save(&s.cfg);
                     android::set_icon(color_name);
