@@ -183,7 +183,7 @@ pub(crate) fn path() -> Option<PathBuf> {
 }
 
 pub fn load() -> Config {
-    // `GYR_URL` / `GYR_TOKEN` override the file, handy for a first run or a script.
+    // `GYR_URL` / `GYR_KEY` (or `GYR_TOKEN`) override the file, handy for a first run or a script.
     let mut cfg: Config = path()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -191,9 +191,9 @@ pub fn load() -> Config {
     if let Ok(url) = std::env::var("GYR_URL") {
         cfg.url = url;
     }
-    if let Ok(token) = std::env::var("GYR_TOKEN") {
+    if let Ok(key) = std::env::var("GYR_KEY").or_else(|_| std::env::var("GYR_TOKEN")) {
         cfg.mode = "token".into();
-        cfg.token = token;
+        cfg.token = key;
     }
     cfg
 }

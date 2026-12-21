@@ -22,9 +22,9 @@ async function main(): Promise<void> {
   const { providers, default: defaultModel, cheap: cheapModel } = await runtime.listModels();
 
   const authMode = config.auth.token
-    ? "token"
+    ? "key"
     : config.auth.user && config.auth.pass
-      ? "basic"
+      ? "password"
       : "localhost-only";
 
   console.log(`[gyr] listening on http://${host}:${port} (ws: /api/ws, auth: ${authMode})`);

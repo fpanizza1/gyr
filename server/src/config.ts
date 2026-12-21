@@ -143,7 +143,7 @@ export function loadConfig(overrides?: Partial<{ dataDir: string; port: number; 
     dbPath: join(dataDir, "gyr.sqlite"),
     memoryDbPath: join(dataDir, "memory.sqlite"),
     auth: {
-      token: process.env.GYR_AUTH_TOKEN?.trim() || undefined,
+      token: process.env.GYR_KEY?.trim() || process.env.GYR_AUTH_TOKEN?.trim() || undefined,
       user: process.env.GYR_AUTH_USER?.trim() || undefined,
       pass: process.env.GYR_AUTH_PASS?.trim() || undefined,
     },

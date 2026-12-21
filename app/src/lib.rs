@@ -19,7 +19,7 @@ use std::rc::Rc;
 
 use rune::{AppSpec, Cx, El, InlineAlign, InlineBox, KeyEvent, PointerPress, ScrollSpec, TextEdit, Tx, col, el, memo, row, text};
 use rune_kit::shell::{PaneState, RowStatus, Sidebar, SidebarRow, SplitView, Toolbar};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, InlineBoxItem, InlineDecorations, Kit, Markdown, MenuItem, SegmentedControl, Switch, TextArea, TextInput, context_menu};
+use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, InlineBoxItem, InlineDecorations, Kit, Markdown, MenuItem, SegmentedControl, Switch, TextArea, TextInput, context_menu};
 
 use config::Config;
 use hermes::{Chat, Conn, Hermes, HermesUpdate, Item, channel_label};
@@ -82,6 +82,12 @@ pub(crate) struct State {
     menu: Option<(String, PointerPress)>,
     /// The composer's model picker is open.
     pub(crate) model_menu: bool,
+    /// The searchable "Manage models" popup dialog is open.
+    pub(crate) models_dialog: bool,
+    /// Search filter inside the "Manage models" dialog.
+    pub(crate) model_filter: TextEdit,
+    /// Optional provider slug filter inside the "Manage models" dialog (`None` = All).
+    pub(crate) model_provider_filter: Option<String>,
     /// The chat being renamed in the sidebar.
     renaming: Option<String>,
     rename: TextEdit,
@@ -615,10 +621,21 @@ impl State {
             || self.menu.is_some()
             || self.msg_menu.is_some()
             || self.model_menu
+            || self.models_dialog
         {
             return;
         }
         self.composer.focused = true;
+    }
+
+    pub(crate) fn open_models_dialog(&mut self, provider: Option<String>) {
+        self.model_menu = false;
+        self.models_dialog = true;
+        self.model_provider_filter = provider;
+        self.model_filter.focused = true;
+        if !self.h.models.loaded || self.h.models.error.is_some() {
+            self.h.load_models();
+        }
     }
 
     /// Tracks native window focus and, on desktop, returns focus to the composer when the window
@@ -2868,8 +2885,8 @@ fn model_picker(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     } else if visible.is_empty() {
         menu = menu.item(
             MenuItem::new("All models are hidden")
-                .description("Manage visible providers and models in Settings")
-                .disabled(true),
+                .description("Click to choose visible models")
+                .on_select(|s: &mut State| s.open_models_dialog(None)),
         );
     }
     for p in &visible {
@@ -2883,6 +2900,13 @@ fn model_picker(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 s.sync_toast_timer();
             }));
         }
+    }
+    if m.loaded && !m.providers.is_empty() && !visible.is_empty() {
+        menu = menu.item(
+            MenuItem::new("Manage models…")
+                .key("model-menu-manage")
+                .on_select(|s: &mut State| s.open_models_dialog(None)),
+        );
     }
     menu.on_close(|s: &mut State| s.model_menu = false).build(k, layer).shrink()
 }
@@ -3746,52 +3770,32 @@ fn settings_section(k: &Kit, title: &str, body: El) -> El {
         .child(col().w_full().gap(8.0).padding(16.0).radius(10.0).fill(c.layer_01).border(1.0, c.border_base).child(body))
 }
 
-/// Controls which providers and models appear in the composer's chat model picker.
+/// Compact Settings summary card for chat model visibility; opens the searchable popup dialog.
 fn models_section(s: &State, k: &Kit) -> El {
     let c = &k.c;
     let m = &s.h.models;
     let total_models: usize = m.providers.iter().map(|p| p.models.len()).sum();
     let visible_models: usize = s.cfg.visible_providers(&m.providers).iter().map(|p| p.models.len()).sum();
 
-    let mut header = row()
+    let summary = col()
         .w_full()
-        .gap(12.0)
-        .center_y()
+        .gap(2.0)
         .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text("Choose which providers and models appear in the chat model picker.")
-                        .font(k.ty.small)
-                        .color(c.text_muted)
-                        .wrap(),
-                )
-                .children((m.loaded && total_models > 0).then(|| {
-                    let count = if visible_models == total_models {
-                        format!("{total_models} models shown")
-                    } else {
-                        format!("{visible_models} of {total_models} models shown")
-                    };
-                    text(count).font(k.ty.small).color(c.text_faint)
-                })),
-        );
+            text("Choose which providers and models appear in the chat model picker.")
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        )
+        .children((m.loaded && total_models > 0).then(|| {
+            let count = if visible_models == total_models {
+                format!("{total_models} models shown across {} providers", m.providers.len())
+            } else {
+                format!("{visible_models} of {total_models} models shown across {} providers", m.providers.len())
+            };
+            text(count).font(k.ty.small).color(c.text_faint)
+        }));
 
-    if m.loaded && !m.providers.is_empty() {
-        let mut reset = Button::new("Show all")
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small);
-        if s.cfg.has_hidden_models() {
-            reset = reset.on_press(|s: &mut State| {
-                s.cfg.show_all_models();
-                s.save_config();
-            });
-        }
-        header = header.child(reset.build(k).key("models-show-all"));
-    }
-
-    let body = col().w_full().gap(12.0).child(header);
+    let mut body = col().w_full().gap(12.0).child(summary);
 
     if s.h.conn != Conn::Connected && !m.loaded {
         return body.child(
@@ -3834,99 +3838,331 @@ fn models_section(s: &State, k: &Kit) -> El {
         );
     }
 
-    let mut list = col().w_full().gap(10.0);
-    for (idx, p) in m.providers.iter().enumerate() {
+    let mut pills = row().w_full().gap(6.0).flex_wrap();
+    for p in &m.providers {
         let pname = if p.name.is_empty() { p.slug.clone() } else { p.name.clone() };
         let visible_in_prov = p.models.iter().filter(|model| s.cfg.is_model_visible(&p.slug, model)).count();
-        let prov_on = if p.models.is_empty() {
-            s.cfg.is_provider_visible(&p.slug)
-        } else {
-            visible_in_prov > 0
-        };
-        let slug_toggle = p.slug.clone();
+        let slug = p.slug.clone();
+        pills = pills.child(
+            Button::new(format!("{pname} {visible_in_prov}/{}", p.models.len()))
+                .variant(if visible_in_prov > 0 { ButtonVariant::Neutral } else { ButtonVariant::Ghost })
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State| s.open_models_dialog(Some(slug.clone())))
+                .build(k)
+                .key(format!("models-pill-{}", p.slug)),
+        );
+    }
+    body = body.child(pills);
 
-        let mut heading = row()
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(8.0)
-            .center_y()
-            .child(
-                text(pname.clone())
-                    .font(k.ty.ui_medium)
-                    .color(if prov_on { c.text_base } else { c.text_faint })
-                    .truncate()
-                    .shrink(),
-            );
-        if !p.slug.is_empty() && p.slug != pname {
-            heading = heading.child(text(p.slug.clone()).font(k.ty.mono).color(c.text_faint).truncate().shrink());
-        }
-        if !p.models.is_empty() && visible_in_prov < p.models.len() {
-            heading = heading.child(
-                text(format!("{visible_in_prov}/{}", p.models.len()))
-                    .font(k.ty.small)
-                    .color(c.text_faint),
-            );
-        }
+    let mut actions = row().w_full().gap(8.0).center_y().child(
+        Button::new("Manage models…")
+            .variant(ButtonVariant::Contrast)
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut State| s.open_models_dialog(None))
+            .build(k)
+            .key("models-manage"),
+    );
+    if s.cfg.has_hidden_models() {
+        actions = actions.child(
+            Button::new("Show all")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| {
+                    s.cfg.show_all_models();
+                    s.save_config();
+                })
+                .build(k)
+                .key("models-show-all"),
+        );
+    }
+    body.child(actions)
+}
 
-        let prov_row = row()
-            .w_full()
-            .gap(12.0)
-            .center_y()
-            .child(heading)
+/// Searchable, provider-filterable modal popup for managing which models appear in the chat picker.
+fn models_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    let c = &k.c;
+    let m = &s.h.models;
+    let total_models: usize = m.providers.iter().map(|p| p.models.len()).sum();
+    let visible_models: usize = s.cfg.visible_providers(&m.providers).iter().map(|p| p.models.len()).sum();
+
+    let search = TextInput::new(&s.model_filter)
+        .placeholder("Search models or providers…")
+        .width(None)
+        .leading_icon(&rune_kit::glyphs::SEARCH)
+        .clear_button()
+        .on_edit(|s: &mut State| &mut s.model_filter)
+        .build(k)
+        .key("models-search");
+
+    let mut chips = row().w_full().gap(6.0).flex_wrap().child(
+        Button::new(format!("All ({visible_models}/{total_models})"))
+            .variant(if s.model_provider_filter.is_none() { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut State| s.model_provider_filter = None)
+            .build(k)
+            .key("models-filter-all"),
+    );
+    for p in &m.providers {
+        let pname = if p.name.is_empty() { p.slug.clone() } else { p.name.clone() };
+        let visible_in_prov = p.models.iter().filter(|model| s.cfg.is_model_visible(&p.slug, model)).count();
+        let active = s.model_provider_filter.as_deref() == Some(p.slug.as_str());
+        let slug = p.slug.clone();
+        chips = chips.child(
+            Button::new(format!("{pname} ({visible_in_prov}/{})", p.models.len()))
+                .variant(if active { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State| {
+                    if s.model_provider_filter.as_deref() == Some(slug.as_str()) {
+                        s.model_provider_filter = None;
+                    } else {
+                        s.model_provider_filter = Some(slug.clone());
+                    }
+                })
+                .build(k)
+                .key(format!("models-filter-{}", p.slug)),
+        );
+    }
+
+    let words: Vec<String> = s.model_filter.text.to_lowercase().split_whitespace().map(str::to_owned).collect();
+    let searching = !words.is_empty();
+
+    let mut list = col().w_full().gap(10.0);
+    let mut rendered_groups = 0usize;
+
+    if let Some(e) = &m.error {
+        list = list
+            .child(text(format!("Couldn't load the models: {e}")).font(k.ty.small).color(c.danger.fg).wrap().selectable(true))
             .child(
-                Switch::new(prov_on)
-                    .label(format!("Show {pname}"))
-                    .hide_label()
-                    .on_toggle(move |s: &mut State| {
-                        s.cfg.set_provider_visible(&slug_toggle, !prov_on);
-                        s.save_config();
-                    })
+                Button::new("Try again")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| s.h.load_models())
                     .build(k)
-                    .key(format!("provider-toggle-{}", p.slug)),
+                    .key("models-dialog-retry"),
             );
+    } else if m.loading || !m.loaded {
+        list = list.child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .py(12.0)
+                .child(rune_kit::Spinner::new().build(k))
+                .child(text("Loading models…").font(k.ty.small).color(c.text_faint)),
+        );
+    } else if m.providers.is_empty() {
+        list = list.child(text("No providers are set up on this Gyr server.").font(k.ty.small).color(c.text_faint).wrap());
+    } else {
+        for p in &m.providers {
+            if let Some(filter_slug) = &s.model_provider_filter
+                && *filter_slug != p.slug
+            {
+                continue;
+            }
+            let pname = if p.name.is_empty() { p.slug.clone() } else { p.name.clone() };
+            let pname_l = pname.to_lowercase();
+            let pslug_l = p.slug.to_lowercase();
+            let matching_models: Vec<&String> = p
+                .models
+                .iter()
+                .filter(|model| {
+                    if !searching {
+                        return true;
+                    }
+                    let ml = model.to_lowercase();
+                    words.iter().all(|w| ml.contains(w) || pname_l.contains(w) || pslug_l.contains(w))
+                })
+                .collect();
+            if searching && matching_models.is_empty() {
+                continue;
+            }
 
-        let mut group = col().w_full().gap(6.0);
-        if idx > 0 {
-            group = group.child(el().w_full().h(1.0).fill(c.border_base)).pt(4.0);
+            let visible_in_prov = p.models.iter().filter(|model| s.cfg.is_model_visible(&p.slug, model)).count();
+            let prov_on = if p.models.is_empty() {
+                s.cfg.is_provider_visible(&p.slug)
+            } else {
+                visible_in_prov > 0
+            };
+            let slug_toggle = p.slug.clone();
+
+            let mut heading = row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(pname.clone())
+                        .font(k.ty.ui_medium)
+                        .color(if prov_on { c.text_base } else { c.text_faint })
+                        .truncate()
+                        .shrink(),
+                );
+            if !p.slug.is_empty() && p.slug != pname {
+                heading = heading.child(text(p.slug.clone()).font(k.ty.mono).color(c.text_faint).truncate().shrink());
+            }
+            if !p.models.is_empty() {
+                heading = heading.child(
+                    text(format!("{visible_in_prov}/{}", p.models.len()))
+                        .font(k.ty.small)
+                        .color(c.text_faint),
+                );
+            }
+
+            let prov_row = row()
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(heading)
+                .child(
+                    Switch::new(prov_on)
+                        .label(format!("Show {pname}"))
+                        .hide_label()
+                        .on_toggle(move |s: &mut State| {
+                            s.cfg.set_provider_visible(&slug_toggle, !prov_on);
+                            s.save_config();
+                        })
+                        .build(k)
+                        .key(format!("provider-toggle-{}", p.slug)),
+                );
+
+            let mut group = col().w_full().gap(6.0);
+            if rendered_groups > 0 {
+                group = group.child(el().w_full().h(1.0).fill(c.border_base)).pt(4.0);
+            }
+            group = group.child(prov_row);
+
+            if !matching_models.is_empty() {
+                let mut models_col = col().w_full().pl(16.0).gap(4.0);
+                for model in matching_models {
+                    let effective_on = s.cfg.is_model_visible(&p.slug, model);
+                    let (slug2, model2) = (p.slug.clone(), model.clone());
+                    let mrow = row()
+                        .w_full()
+                        .gap(12.0)
+                        .center_y()
+                        .py(2.0)
+                        .child(
+                            text(model.clone())
+                                .font(k.ty.small)
+                                .color(if effective_on { c.text_base } else { c.text_faint })
+                                .truncate()
+                                .shrink()
+                                .grow(1.0),
+                        )
+                        .child(
+                            Switch::new(effective_on)
+                                .label(format!("Show {model}"))
+                                .hide_label()
+                                .on_toggle(move |s: &mut State| {
+                                    s.cfg.set_model_visible(&slug2, &model2, !effective_on);
+                                    s.save_config();
+                                })
+                                .build(k)
+                                .key(format!("model-toggle-{}-{model}", p.slug)),
+                        );
+                    models_col = models_col.child(mrow);
+                }
+                group = group.child(models_col);
+            }
+            list = list.child(group.key(format!("settings-provider-{}", p.slug)));
+            rendered_groups += 1;
         }
-        group = group.child(prov_row);
 
-        if !p.models.is_empty() {
-            let mut models_col = col().w_full().pl(16.0).gap(4.0);
-            for model in &p.models {
-                let effective_on = s.cfg.is_model_visible(&p.slug, model);
-                let (slug2, model2) = (p.slug.clone(), model.clone());
-                let mrow = row()
+        if rendered_groups == 0 {
+            list = list.child(
+                row()
                     .w_full()
-                    .gap(12.0)
+                    .gap(8.0)
                     .center_y()
-                    .py(2.0)
+                    .py(12.0)
+                    .child(text("No matching models").font(k.ty.small).color(c.text_faint).grow(1.0))
                     .child(
-                        text(model.clone())
-                            .font(k.ty.small)
-                            .color(if effective_on { c.text_base } else { c.text_faint })
-                            .truncate()
-                            .shrink()
-                            .grow(1.0),
-                    )
-                    .child(
-                        Switch::new(effective_on)
-                            .label(format!("Show {model}"))
-                            .hide_label()
-                            .on_toggle(move |s: &mut State| {
-                                s.cfg.set_model_visible(&slug2, &model2, !effective_on);
-                                s.save_config();
+                        Button::new("Clear filters")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut State| {
+                                s.model_filter = TextEdit::new("");
+                                s.model_provider_filter = None;
                             })
                             .build(k)
-                            .key(format!("model-toggle-{}-{model}", p.slug)),
-                    );
-                models_col = models_col.child(mrow);
-            }
-            group = group.child(models_col);
+                            .key("models-clear-filters"),
+                    ),
+            );
         }
-        list = list.child(group.key(format!("settings-provider-{}", p.slug)));
     }
-    body.child(list)
+
+    let scroll_list = col()
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(list);
+
+    let dialog_body = col()
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .gap(10.0)
+        .child(search)
+        .child(chips)
+        .child(el().w_full().h(1.0).fill(c.border_base))
+        .child(scroll_list);
+
+    let mut footer = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(if total_models == 0 {
+                String::new()
+            } else {
+                format!("{visible_models} of {total_models} models shown")
+            })
+            .font(k.ty.small)
+            .color(c.text_faint)
+            .grow(1.0)
+            .shrink()
+            .truncate(),
+        );
+    if s.cfg.has_hidden_models() {
+        footer = footer.child(
+            Button::new("Show all")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| {
+                    s.cfg.show_all_models();
+                    s.save_config();
+                })
+                .build(k)
+                .key("models-dialog-show-all"),
+        );
+    }
+    footer = footer.child(
+        Button::new("Done")
+            .variant(ButtonVariant::Contrast)
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut State| {
+                s.models_dialog = false;
+                s.model_filter.focused = false;
+            })
+            .build(k)
+            .key("models-dialog-done"),
+    );
+
+    Dialog::new("models-dialog", "Manage models")
+        .description("Toggle entire providers or pick individual models for the chat selector.")
+        .open(s.models_dialog)
+        .width(640.0)
+        .height(580.0)
+        .body_padded(true)
+        .on_close(|s: &mut State| {
+            s.models_dialog = false;
+            s.model_filter.focused = false;
+        })
+        .child(dialog_body)
+        .footer(footer)
+        .build(k, layer);
 }
 
 /// The connection's state, as a dot, a line and (when it failed) the reason.
@@ -3964,10 +4200,10 @@ fn connection_section(s: &State, k: &Kit) -> El {
         .w_full()
         .gap(8.0)
         .child(connection_status(s, k))
-        .child(label("Backend URL"))
+        .child(label("Server address"))
         .child(
             TextInput::new(&f.url)
-                .label("Backend URL")
+                .label("Server address")
                 .placeholder("http://homelab.lan:9130")
                 .width(None)
                 .on_edit(|s: &mut State| &mut s.form.url)
@@ -3975,11 +4211,11 @@ fn connection_section(s: &State, k: &Kit) -> El {
                 .build(k)
                 .key("url"),
         )
-        .child(hint("Your Gyr server URL (default port 9130)."))
-        .child(label("Authentication").pt(8.0))
+        .child(hint("Where your Gyr server is running (default port 9130)."))
+        .child(label("Sign in with").pt(8.0))
         .child(
-            SegmentedControl::new(&["Session token", "Username & password"], Some(usize::from(f.password_mode)))
-                .label("Authentication")
+            SegmentedControl::new(&["Access key", "Username & password"], Some(usize::from(f.password_mode)))
+                .label("Sign in with")
                 .width(None)
                 .on_pick(|s: &mut State, i, _| s.form.password_mode = i == 1)
                 .build(k)
@@ -4007,13 +4243,13 @@ fn connection_section(s: &State, k: &Kit) -> El {
                     .build(k)
                     .key("pass"),
             )
-            .child(hint("Basic auth credentials (GYR_AUTH_USER / GYR_AUTH_PASS)."));
+            .child(hint("Sign in with your server username and password."));
     } else {
         form = form
             .child(
                 TextInput::new(&f.token)
-                    .label("Session token")
-                    .placeholder("Session token")
+                    .label("Access key")
+                    .placeholder("Paste your access key")
                     .secure()
                     .width(None)
                     .on_edit(|s: &mut State| &mut s.form.token)
@@ -4021,7 +4257,7 @@ fn connection_section(s: &State, k: &Kit) -> El {
                     .build(k)
                     .key("token"),
             )
-            .child(hint("The server's GYR_AUTH_TOKEN."));
+            .child(hint("Your server's access key (GYR_KEY)."));
     }
     form = form.child(
         row()
@@ -4295,6 +4531,7 @@ fn finish(s: &State, cx: &mut Cx<State>, k: &Kit, body: El, mut layer: Vec<El>) 
     if let Some(t) = popup(s, cx, k) {
         layer.push(t);
     }
+    models_dialog(s, k, &mut layer);
     let body = menu
         .on_close(|s: &mut State| {
             s.menu = None;
@@ -4388,6 +4625,11 @@ fn on_key(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
     }
     // Escape (Android's Back) first closes whatever is open over the chat: a menu, an edit.
     if ev.key == rune::Key::Escape && ev.mods == rune::Mods::default() {
+        if s.models_dialog {
+            s.models_dialog = false;
+            s.model_filter.focused = false;
+            return true;
+        }
         if s.menu.is_some() || s.msg_menu.is_some() || s.model_menu {
             s.menu = None;
             s.msg_menu = None;
@@ -4435,6 +4677,9 @@ fn new_state(net: Net, cfg: Config) -> State {
         menu: None,
         renaming: None,
         model_menu: false,
+        models_dialog: false,
+        model_filter: TextEdit::new(""),
+        model_provider_filter: None,
         rename: TextEdit::new(""),
         cron_form: CronForm::default(),
         skill_filter: TextEdit::new(""),

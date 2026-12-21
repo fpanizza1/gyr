@@ -1686,10 +1686,43 @@ mod tests {
         });
         settle(&mut rt);
 
+        // Settings shows a compact card with "Manage models…"; clicking it opens the searchable popup.
+        let ([x, y, w, h], _) = rt.presented("models-manage").expect("Manage models button");
+        tap(&mut rt, (x + w * 0.5, y + h * 0.5));
+        assert!(rt.state.models_dialog, "Manage models dialog opens");
+
+        assert!(rt.presented("models-search").is_some());
+        assert!(rt.presented("models-filter-all").is_some());
+        assert!(rt.presented("models-filter-anthropic").is_some());
+        assert!(rt.presented("models-filter-deepseek").is_some());
         assert!(rt.presented("provider-toggle-anthropic").is_some());
         assert!(rt.presented("provider-toggle-deepseek").is_some());
         assert!(rt.presented("model-toggle-anthropic-claude-haiku-5-5").is_some());
         assert!(rt.presented("model-toggle-deepseek-deepseek-flash").is_some());
+
+        let is_live = |rt: &Runtime<State>, key: &str| {
+            rt.elements().into_iter().any(|e| !e.exiting && e.key.as_deref() == Some(key))
+        };
+
+        // Provider filter narrows the popup to just the selected provider.
+        let ([x, y, w, h], _) = rt.presented("models-filter-anthropic").unwrap();
+        tap(&mut rt, (x + w * 0.5, y + h * 0.5));
+        assert_eq!(rt.state.model_provider_filter.as_deref(), Some("anthropic"));
+        assert!(is_live(&rt, "provider-toggle-anthropic"));
+        assert!(!is_live(&rt, "provider-toggle-deepseek"));
+
+        // Search narrows further within the provider.
+        rt.update(|s, _| s.model_filter = rune::TextEdit::new("haiku"));
+        settle(&mut rt);
+        assert!(is_live(&rt, "model-toggle-anthropic-claude-haiku-5-5"));
+        assert!(!is_live(&rt, "model-toggle-anthropic-claude-opus-5-5"));
+
+        // Clear search and provider filter to show all providers again.
+        rt.update(|s, _| {
+            s.model_filter = rune::TextEdit::new("");
+            s.model_provider_filter = None;
+        });
+        settle(&mut rt);
 
         let ([x, y, w, h], _) = rt.presented("provider-toggle-deepseek").unwrap();
         tap(&mut rt, (x + w * 0.5, y + h * 0.5));
@@ -1707,6 +1740,11 @@ mod tests {
         let ([x, y, w, h], _) = rt.presented("model-toggle-anthropic-claude-haiku-5-5").unwrap();
         tap(&mut rt, (x + w * 0.5, y + h * 0.5));
         assert!(rt.state.cfg.is_model_hidden("anthropic", "claude-haiku-5-5"));
+
+        // Close dialog via Done button.
+        let ([x, y, w, h], _) = rt.presented("models-dialog-done").expect("Done button");
+        tap(&mut rt, (x + w * 0.5, y + h * 0.5));
+        assert!(!rt.state.models_dialog);
 
         rt.update(|s, _| {
             s.page = crate::Page::Chat;
@@ -1731,7 +1769,7 @@ mod tests {
             .elements()
             .into_iter()
             .any(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains("All models are hidden")));
-        assert!(has_all_hidden, "picker explains all models are hidden and points to Settings");
+        assert!(has_all_hidden, "picker explains all models are hidden");
 
         rt.update(|s, _| {
             s.model_menu = false;
