@@ -36,6 +36,12 @@ cargo run --release
 
 Connect to `http://127.0.0.1:9130` (or `http://homelab.lan:9130`) with your `GYR_AUTH_TOKEN` (or `GYR_AUTH_USER`/`GYR_AUTH_PASS`), or override via `GYR_URL` and `GYR_TOKEN`.
 
+### Updating a server checkout
+
+```bash
+scripts/update-server.sh   # git pull, npm ci, build, restart gyr.service
+```
+
 ### 3. Live Protocol Probe
 
 ```bash
