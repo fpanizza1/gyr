@@ -110,7 +110,7 @@ export class McpManager {
         throw new Error(`MCP server "${serverName}" must specify either "command" (stdio) or "url" (HTTP).`);
       }
 
-      const client = new Client({ name: "gyr", version: "0.0.2" });
+      const client = new Client({ name: "gyr", version: "0.0.3" });
       try {
         await client.connect(transport);
         this.#connections.set(serverName, { client, transport });
