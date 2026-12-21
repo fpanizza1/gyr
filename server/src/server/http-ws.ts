@@ -10,7 +10,7 @@ import type { UpdateCronJobPatch } from "../scheduler/cron.js";
 import type { ServerEvent, TriggerType } from "../types.js";
 import { applyServerUpdate, checkServerUpdate } from "../update.js";
 
-const SERVER_VERSION = "0.0.1";
+const SERVER_VERSION = "0.0.2";
 const HEARTBEAT_INTERVAL_MS = 15_000;
 const MAX_WEBHOOK_BYTES = 1024 * 1024;
 
