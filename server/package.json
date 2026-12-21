@@ -14,6 +14,7 @@
   "dependencies": {
     "@earendil-works/chord": "latest",
     "@earendil-works/pi-ai": "latest",
+    "@earendil-works/pi-codemode": "1.10.0",
     "@earendil-works/pi-durable": "latest",
     "@modelcontextprotocol/sdk": "^1.12.0",
     "croner": "^9.0.0",

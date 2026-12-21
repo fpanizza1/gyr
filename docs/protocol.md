@@ -43,7 +43,7 @@ Server → Client live events (notifications, no `id`):
 #### Sessions
 - `session.list` `{ archived?: boolean, limit?: number }` → `{ sessions: SessionSummary[] }`
 - `session.create` `{ title?: string, provider?: string, model?: string }` → `{ session: SessionSummary }`
-- `session.get` `{ session_id: string }` → `{ session, items: TranscriptItem[], todos, subagents, pending_prompts, context, running }`
+- `session.get` `{ session_id: string }` → `{ session, items: TranscriptItem[], todos, subagents, btw, pending_prompts, context, running }`
 - `session.update` `{ session_id: string, title?: string, archived?: boolean, provider?: string, model?: string }` → `{ session }`
 - `session.delete` `{ session_id: string }` → `{ ok: true }`
 - `session.search` `{ query: string, limit?: number }` → `{ matches: SearchMatch[] }`
@@ -52,8 +52,10 @@ Server → Client live events (notifications, no `id`):
 
 #### Turns & Live Control
 - `turn.submit` `{ session_id: string, text: string, attachments?: string[], edit_entry_id?: string }` → `{ turn_id: string, fence_token: number }`
-- `turn.steer` `{ session_id: string, text: string, subagent_id?: string }` → `{ ok: true }`
+- `turn.steer` `{ session_id: string, text: string, subagent_id?: string }` → `{ ok: true }` — injects guidance into the running turn at the next safe boundary (or starts a normal turn if the chat went idle). Marked with `steered: true` in the transcript.
 - `turn.stop` `{ session_id: string, subagent_id?: string }` → `{ ok: true }`
+- `btw.ask` `{ session_id: string, text: string }` → `{ side_id: string }` — starts an isolated, read-only side conversation while the main turn continues.
+- `btw.stop` `{ session_id: string, side_id: string }` → `{ ok: true }` — stops only that side question.
 - `prompt.respond` `{ prompt_id: string, decision: string | Record<string, string> }` → `{ ok: true }`
 
 #### Models
@@ -86,6 +88,11 @@ Server → Client live events (notifications, no `id`):
 | :--- | :--- |
 | `sessions.changed` | `{ session_id?: string, reason: string }` |
 | `turn.start` | `{ turn_id, fence_token, entry_id }` |
+| `turn.steered` | `{ turn_id, text }` |
+| `btw.start` | `{ side_id, question }` |
+| `btw.delta` | `{ side_id, delta }` |
+| `btw.done` | `{ side_id, text, status }` |
+| `btw.error` | `{ side_id, message }` |
 | `turn.delta` | `{ turn_id, delta }` |
 | `turn.thinking` | `{ turn_id, delta }` |
 | `turn.done` | `{ turn_id, entry_id, text, usage, context }` |

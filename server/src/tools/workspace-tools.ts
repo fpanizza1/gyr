@@ -14,12 +14,12 @@ import {
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { createBashTool } from "@earendil-works/pi-durable/tools";
-import { arr, bool, int, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { arr, bool, int, map, num, obj, oneOf, opt, str, unknown } from "@earendil-works/pi-schema";
 import { parseModelRef } from "../config.js";
 import type { MemoryCategory, MemoryStore } from "../memory/store.js";
 import type { CronScheduler } from "../scheduler/cron.js";
 import type { SkillStore } from "../skills/loader.js";
-import type { SubagentState, TodoItem } from "../types.js";
+import type { SubagentState, TodoItem, TriggerType } from "../types.js";
 import { compressShellOutput, maybeWrapWithRtk } from "./rtk.js";
 import {
   ApprovalSignal,
@@ -678,15 +678,33 @@ function createSubagentExtension(deps: CoreExtensionDeps): Extension {
 function createScheduleExtension(deps: CoreExtensionDeps): Extension {
   const scheduleManage = defineTool({
     name: "schedule_manage",
-    description: "Manage durable cron self-wakeup jobs (list, create, update, delete, run).",
+    description:
+      "Manage durable multi-trigger automations (list, create, update, delete, run) across 7 trigger types: schedule, webhook, http_watch, file_watch, command_watch, event, email.",
     parameters: obj({
       action: oneOf(["list", "create", "update", "delete", "run"]),
-      id: opt(str({ description: "Job ID (required for update, delete, run)" })),
-      name: opt(str({ description: "Job display name" })),
-      schedule: opt(str({ description: "Cron expression (e.g. '0 9 * * *') or ISO-8601 one-shot timestamp (e.g. '2027-01-25T09:00:00-03:00')" })),
-      prompt: opt(str({ description: "Prompt delivered when the job fires (optional when script_only is true)" })),
+      id: opt(str({ description: "Automation ID (required for update, delete, run)" })),
+      name: opt(str({ description: "Automation display name" })),
+      trigger_type: opt(
+        oneOf(["schedule", "webhook", "http_watch", "file_watch", "command_watch", "event", "email"], {
+          description: "Trigger type (default: schedule)",
+        }),
+      ),
+      trigger_config: opt(
+        map(unknown({ description: "Trigger configuration field" }), {
+          description:
+            "Config object for the trigger_type (webhook: slug/secret/filter; http_watch: url/interval_seconds/mode/headers; file_watch: path/recursive/extensions/debounce_ms; command_watch: command/interval_seconds/match; event: event/filter_job_id; email: host/port/tls/username/password/mailbox/from_filter/subject_filter/interval_seconds)",
+        }),
+      ),
+      schedule: opt(
+        str({
+          description:
+            "Cron expression (e.g. '0 9 * * *') or ISO-8601 one-shot timestamp (required for trigger_type='schedule')",
+        }),
+      ),
+      prompt: opt(str({ description: "Prompt delivered when the automation fires (optional when script_only is true)" })),
       check_cmd: opt(str({ description: "Optional zero-token shell pre-check; LLM only wakes if exit 0 and stdout non-empty" })),
-      script_only: opt(bool({ description: "Run check_cmd and push non-empty stdout directly with $0 LLM tokens" })),
+      script_only: opt(bool({ description: "Run check_cmd (or command_watch command) and push stdout directly with $0 LLM tokens" })),
+      cooldown_seconds: opt(int({ minimum: 0, description: "Minimum seconds between automatic triggers (0 = disabled)" })),
       enabled: opt(bool()),
       deliver_push: opt(bool()),
     }),
@@ -694,35 +712,51 @@ function createScheduleExtension(deps: CoreExtensionDeps): Extension {
       switch (args.action) {
         case "list": {
           const jobs = deps.cron.list();
-          if (jobs.length === 0) return textResult("No scheduled cron jobs.");
+          if (jobs.length === 0) return textResult("No automations configured.");
           const lines = jobs.map((j) => {
             const next = j.next_run_at ? new Date(j.next_run_at).toISOString() : "none";
             const status = j.last_status ?? "never run";
+            const summary = j.trigger_summary || j.schedule;
             const check = j.check_cmd ? ` check="${j.check_cmd}"` : "";
+            const cooldown = j.cooldown_seconds ? ` cooldown=${j.cooldown_seconds}s` : "";
+            const webhook = j.webhook_url ? ` hook=${j.webhook_url}` : "";
             const flags = `${j.one_shot ? ", once" : ""}${j.script_only ? ", script_only" : ""}`;
-            return `- [${j.id}] ${j.name} (${j.schedule}${flags}) enabled=${j.enabled} push=${j.deliver_push}${check} last="${status}" next=${next}`;
+            return `- [${j.id}] ${j.name} [${j.trigger_type}] (${summary}${flags}) enabled=${j.enabled} push=${j.deliver_push}${cooldown}${webhook}${check} last="${status}" next=${next}`;
           });
           return textResult(lines.join("\n"));
         }
         case "create": {
-          if (!args.name || !args.schedule || (!args.script_only && !args.prompt)) {
-            return textResult("create requires name, schedule, and prompt (or script_only + check_cmd).", true);
+          const triggerType = (args.trigger_type ?? "schedule") as TriggerType;
+          if (!args.name || (triggerType === "schedule" && !args.schedule) || (!args.script_only && !args.prompt)) {
+            return textResult(
+              "create requires name, prompt (or script_only), and schedule when trigger_type='schedule'.",
+              true,
+            );
           }
           const job = deps.cron.create({
             name: args.name,
-            schedule: args.schedule,
+            schedule: args.schedule ?? "",
             prompt: args.prompt ?? "",
+            trigger_type: triggerType,
+            ...(args.trigger_config !== undefined ? { trigger_config: args.trigger_config } : {}),
+            ...(args.cooldown_seconds !== undefined ? { cooldown_seconds: args.cooldown_seconds } : {}),
             ...(args.check_cmd !== undefined ? { check_cmd: args.check_cmd } : {}),
             ...(args.script_only !== undefined ? { script_only: args.script_only } : {}),
             ...(args.enabled !== undefined ? { enabled: args.enabled } : {}),
             ...(args.deliver_push !== undefined ? { deliver_push: args.deliver_push } : {}),
           });
-          return textResult(`Created cron job [${job.id}] "${job.name}" (${job.schedule}).`);
+          const hookInfo = job.webhook_url ? ` webhook=${job.webhook_url}` : "";
+          return textResult(
+            `Created automation [${job.id}] "${job.name}" (${job.trigger_type}: ${job.trigger_summary || job.schedule}).${hookInfo}`,
+          );
         }
         case "update": {
           if (!args.id) return textResult("update requires id.", true);
           const updated = deps.cron.update(args.id, {
             ...(args.name !== undefined ? { name: args.name } : {}),
+            ...(args.trigger_type !== undefined ? { trigger_type: args.trigger_type as TriggerType } : {}),
+            ...(args.trigger_config !== undefined ? { trigger_config: args.trigger_config } : {}),
+            ...(args.cooldown_seconds !== undefined ? { cooldown_seconds: args.cooldown_seconds } : {}),
             ...(args.schedule !== undefined ? { schedule: args.schedule } : {}),
             ...(args.prompt !== undefined ? { prompt: args.prompt } : {}),
             ...(args.check_cmd !== undefined ? { check_cmd: args.check_cmd } : {}),
@@ -730,22 +764,24 @@ function createScheduleExtension(deps: CoreExtensionDeps): Extension {
             ...(args.enabled !== undefined ? { enabled: args.enabled } : {}),
             ...(args.deliver_push !== undefined ? { deliver_push: args.deliver_push } : {}),
           });
-          if (!updated) return textResult(`Cron job [${args.id}] not found.`, true);
-          return textResult(`Updated cron job [${updated.id}] "${updated.name}" (${updated.schedule}) enabled=${updated.enabled}.`);
+          if (!updated) return textResult(`Automation [${args.id}] not found.`, true);
+          return textResult(
+            `Updated automation [${updated.id}] "${updated.name}" (${updated.trigger_type}: ${updated.trigger_summary || updated.schedule}) enabled=${updated.enabled}.`,
+          );
         }
         case "delete": {
           if (!args.id) return textResult("delete requires id.", true);
           const ok = deps.cron.delete(args.id);
-          return textResult(ok ? `Deleted cron job [${args.id}].` : `Cron job [${args.id}] not found.`, !ok);
+          return textResult(ok ? `Deleted automation [${args.id}].` : `Automation [${args.id}] not found.`, !ok);
         }
         case "run": {
           if (!args.id) return textResult("run requires id.", true);
           const res = await deps.cron.runNow(args.id);
           if (res.skipped) {
-            return textResult(`Cron job [${args.id}] skipped by check_cmd (zero tokens spent).`);
+            return textResult(`Automation [${args.id}] skipped (${res.reason ?? "zero tokens spent"}).`);
           }
           return textResult(
-            `Cron job [${args.id}] completed (session=${res.sessionId ?? "unknown"}):\n${res.reply ?? ""}`.trim(),
+            `Automation [${args.id}] completed (session=${res.sessionId ?? "unknown"}):\n${res.reply ?? ""}`.trim(),
           );
         }
       }

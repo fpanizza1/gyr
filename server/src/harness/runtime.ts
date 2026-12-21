@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { basename, extname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { WatchHandle } from "@earendil-works/chord/watch";
+import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import type {
   AssistantMessage,
   ImageContent,
@@ -15,9 +16,12 @@ import type {
   UserMessage,
 } from "@earendil-works/pi-ai";
 import {
+  AgentDoc,
   AssistantEntry,
   CompactionEntry,
+  ConversationIdle,
   createRegistry,
+  defineDoc,
   defineExtension,
   Harness,
   LiveDoc,
@@ -38,6 +42,7 @@ import {
   type Storage,
   type ToolSlot,
 } from "@earendil-works/pi-durable";
+import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { createFitImagesExtension, fitImage } from "@earendil-works/pi-durable/images/fit";
 import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/node";
@@ -72,6 +77,7 @@ import { createWebExtension } from "../tools/web.js";
 import { createCoreGyrExtensions, SubagentsDoc, TodoDoc } from "../tools/workspace-tools.js";
 import type {
   AttachmentRecord,
+  BtwThread,
   ContextUsage,
   CronJob,
   ServerEvent,
@@ -109,6 +115,7 @@ export interface SessionDetail {
   items: TranscriptItem[];
   todos: TodoItem[];
   subagents: SubagentState[];
+  btw: BtwThread[];
   pending_prompts: Array<{
     prompt_id: string;
     kind: "approval" | "clarify";
@@ -154,6 +161,41 @@ interface SessionWatchState {
   activeTurn?: ActiveTurnState;
 }
 
+interface SideLaneState {
+  id: string;
+  parentSessionId: string;
+  parentConvId: ConversationId;
+  convId: ConversationId;
+  watch: WatchHandle<ConversationView>;
+  question: string;
+  answer: string;
+  status: BtwThread["status"];
+  error?: string;
+  startedAt: number;
+  finishedAt?: number;
+  aborted: boolean;
+}
+
+type BtwDocValue = { items: BtwThread[] };
+
+/** Durable per-chat history of /btw side questions (kept out of the main transcript). */
+export const BtwDoc = defineDoc<BtwDocValue>({
+  kind: "gyr.btw",
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "initial",
+  initial: () => ({ items: [] }),
+  checkpointWhen: () => false,
+});
+
+const BTW_READONLY_TOOLS = ["read", "search_files", "web_search", "web_fetch"] as const;
+const BTW_INSTRUCTIONS = [
+  "You are answering a /btw side question from the user while the main Gyr agent continues its current task.",
+  "You have read-only tools only. Do not try to modify files, run shell commands, schedule automations, or otherwise change the workspace or the main task.",
+  "The recent main conversation below is a snapshot for context. Answer the side question directly and concisely. If answering or acting would require changing the main task, say what the main agent should do instead.",
+].join("\n");
+
 const IMAGE_EXT_MIME: Record<string, string> = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
@@ -189,7 +231,8 @@ const CORE_INSTRUCTIONS = [
   "When sharing a local file, screenshot, chart, or generated artifact with the user, include `MEDIA:<absolute_path>` on its own line (or inline) so the client can preview and download it directly.",
   "For background/scheduled checks where there is genuinely nothing notable to report, reply with `[SILENT]` so no notification is sent.",
   "Self-learning without bloat: store short recurring preferences, formatting rules, or corrections via `memory_remember` (`preference`, `routine`, or `mistake`) rather than creating `.md` files. Only use `skill_save` for genuine multi-step repeatable procedures (or when explicitly asked), always checking `skill_search` first to update an existing skill instead of duplicating.",
-  "Scheduled tasks: use `schedule_manage` when the user wants recurring checks or reminders; prefer a lightweight `check_cmd` for polling jobs so you only wake up when something changed, and set `deliver_push: true` for phone alerts.",
+  "Automations: use `schedule_manage` to create/manage automations across all 7 trigger types (`schedule`, `webhook`, `http_watch`, `file_watch`, `command_watch`, `event`, `email`) with optional `cooldown_seconds`. Prefer zero-token `check_cmd`, `http_watch`, `command_watch`, or `script_only: true` before waking an LLM, and set `deliver_push: true` for phone alerts.",
+  "Speed and cost: for multi-step, repetitive, or fan-out tool work (many reads/searches, filtering large outputs, loops, or conditional chains), write one `codemode` JavaScript script that calls `tools.<name>(args)` in the sandbox instead of making many separate tool-call round trips; nested outputs stay out of context. Keep simple one-off actions as direct tool calls.",
   "When you need deferred tools (browser, MCP, background processes), discover them via tool_search.",
 ].join("\n");
 
@@ -402,6 +445,44 @@ function parseSubagentsDoc(raw: unknown): SubagentState[] {
   return arr.filter((x): x is SubagentState => Boolean(x && typeof x === "object" && "conversation_id" in x));
 }
 
+function parseBtwDoc(raw: unknown): BtwThread[] {
+  if (!raw || typeof raw !== "object") return [];
+  const obj = raw as { items?: unknown };
+  if (!Array.isArray(obj.items)) return [];
+  const out: BtwThread[] = [];
+  for (const item of obj.items) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.id !== "string" || !rec.id) continue;
+    const status =
+      rec.status === "completed" || rec.status === "aborted" || rec.status === "failed" || rec.status === "running"
+        ? rec.status
+        : "completed";
+    out.push({
+      id: rec.id,
+      question: typeof rec.question === "string" ? rec.question : "",
+      answer: typeof rec.answer === "string" ? rec.answer : "",
+      status,
+      ...(typeof rec.error === "string" && rec.error ? { error: rec.error } : {}),
+      started_at: typeof rec.started_at === "number" ? rec.started_at : Date.now(),
+      ...(typeof rec.finished_at === "number" ? { finished_at: rec.finished_at } : {}),
+    });
+  }
+  return out;
+}
+
+function sideToThread(side: SideLaneState): BtwThread {
+  return {
+    id: side.id,
+    question: side.question,
+    answer: side.answer,
+    status: side.status,
+    ...(side.error ? { error: side.error } : {}),
+    started_at: side.startedAt,
+    ...(side.finishedAt !== undefined ? { finished_at: side.finishedAt } : {}),
+  };
+}
+
 function parseConversationId(raw: string): ConversationId | undefined {
   const n = Number(raw);
   if (!Number.isInteger(n) || n <= 0) return undefined;
@@ -437,8 +518,10 @@ export class GyrRuntime {
 
   readonly #inMemory: boolean;
   readonly #images?: ImageProcessor;
+  readonly #codemodeSandbox?: CodemodeSandbox;
   readonly #listeners = new Set<(event: ServerEvent) => void>();
   readonly #watches = new Map<string, SessionWatchState>();
+  readonly #sides = new Map<string, SideLaneState>();
   readonly #sessionToConv = new Map<string, ConversationId>();
   readonly #convToSession = new Map<ConversationId, string>();
   readonly #uploads = new Map<string, AttachmentRecord>();
@@ -465,6 +548,7 @@ export class GyrRuntime {
     cron: CronScheduler;
     harness: Harness;
     images?: ImageProcessor;
+    codemodeSandbox?: CodemodeSandbox;
     defaultModel?: ModelRef;
     cheapModel?: ModelRef;
     onEvent?: (event: ServerEvent) => void;
@@ -483,6 +567,7 @@ export class GyrRuntime {
     this.cron = deps.cron;
     this.harness = deps.harness;
     this.#images = deps.images;
+    this.#codemodeSandbox = deps.codemodeSandbox;
     this.#defaultModel = deps.defaultModel;
     this.#cheapModel = deps.cheapModel;
     this.#uploadsIndexPath = join(deps.config.uploadsDir, "uploads.json");
@@ -592,11 +677,17 @@ export class GyrRuntime {
       },
     });
 
+    const codemodeSandbox = new CodemodeSandbox({
+      timeoutMs: 60_000,
+      memoryLimitBytes: 256 * 1024 * 1024,
+    });
+
     const registry = createRegistry();
     const extensions: Extension[] = [
       createCodingTools({ images }),
       ...(images ? [createFitImagesExtension(images)] : []),
       createToolSearchExtension(),
+      createCodemodeExtension({ sandbox: codemodeSandbox, models: false, inlineBudget: 0 }),
       createGyrSystemPromptExtension(memory, skills, config.soulPath),
       ...createCoreGyrExtensions({
         memory,
@@ -687,6 +778,7 @@ export class GyrRuntime {
       cron,
       harness,
       images,
+      codemodeSandbox,
       defaultModel,
       cheapModel,
       onEvent: opts.onEvent,
@@ -724,6 +816,10 @@ export class GyrRuntime {
       stopPromises.push(ws.watch.stop().catch(() => {}));
     }
     this.#watches.clear();
+    for (const side of this.#sides.values()) {
+      stopPromises.push(side.watch.stop().catch(() => {}));
+    }
+    this.#sides.clear();
     await Promise.allSettled(stopPromises);
 
     try {
@@ -732,6 +828,7 @@ export class GyrRuntime {
       // ignore cleanup error on shutdown
     }
     await this.mcpManager.closeAll().catch(() => {});
+    await this.#codemodeSandbox?.close().catch(() => {});
     await this.harness.close(BACKGROUND_CONTEXT).catch(() => {});
     try {
       this.memory.close();
@@ -953,13 +1050,22 @@ export class GyrRuntime {
     const conv = await this.#requireConversation(sessionId);
     await this.#ensureWatch(sessionId, conv);
 
-    const [agent, entries, live, todoRaw, subagentRaw] = await Promise.all([
+    const [agent, entries, live, todoRaw, subagentRaw, btwRaw] = await Promise.all([
       conv.agent(BACKGROUND_CONTEXT),
       this.#loadAllEntries(conv),
       this.harness.snapshot(LiveDoc, conv.id, BACKGROUND_CONTEXT),
       this.harness.snapshot(TodoDoc, conv.id, BACKGROUND_CONTEXT).catch(() => undefined),
       this.harness.snapshot(SubagentsDoc, conv.id, BACKGROUND_CONTEXT).catch(() => undefined),
+      this.harness.snapshot(BtwDoc, conv.id, BACKGROUND_CONTEXT).catch(() => undefined),
     ]);
+    const btw = parseBtwDoc(btwRaw).map((thread) => {
+      const liveSide = this.#sides.get(thread.id);
+      if (liveSide && liveSide.parentSessionId === sessionId) return sideToThread(liveSide);
+      if (thread.status === "running") {
+        return { ...thread, status: "failed" as const, error: "Side question interrupted by a server restart" };
+      }
+      return thread;
+    });
 
     const { items, lastUsage } = projectTranscript(entries);
     const meta = this.memory.getSessionMeta(sessionId);
@@ -990,6 +1096,7 @@ export class GyrRuntime {
       items,
       todos: parseTodosDoc(todoRaw),
       subagents: parseSubagentsDoc(subagentRaw),
+      btw,
       pending_prompts: pending,
       context,
       running,
@@ -1219,15 +1326,264 @@ export class GyrRuntime {
   }
 
   async steerTurn(sessionId: string, text: string, subagentId?: string): Promise<void> {
-    const conv = await this.#resolveTargetConversation(sessionId, subagentId);
-    await conv.submit(
+    if (subagentId) {
+      const conv = await this.#resolveTargetConversation(sessionId, subagentId);
+      await conv.submit(
+        {
+          type: "input",
+          content: text,
+          whenBusy: "steer",
+        },
+        BACKGROUND_CONTEXT,
+      );
+      return;
+    }
+
+    const conv = await this.#requireConversation(sessionId);
+    const ws = await this.#ensureWatch(sessionId, conv);
+    try {
+      await conv.submit(
+        {
+          type: "input",
+          content: text,
+          whenBusy: "steer",
+          whenIdle: "reject",
+          entry: { kind: "gyr.steer", data: { text } },
+        },
+        BACKGROUND_CONTEXT,
+      );
+    } catch (err) {
+      // The run may have just ended while the client was still typing. Treat the steer as a
+      // normal new turn so the message is never lost.
+      if (err instanceof ConversationIdle) {
+        await this.submitTurn({ sessionId, text });
+        return;
+      }
+      throw err;
+    }
+
+    this.#emit({
+      type: "turn.steered",
+      session_id: sessionId,
+      payload: {
+        turn_id: ws.activeTurn?.turnId ?? "",
+        text,
+      },
+    });
+  }
+
+  /** Ask a side question without touching the main transcript or interrupting its run. */
+  async askBtw(sessionId: string, text: string): Promise<{ side_id: string }> {
+    const question = text.trim();
+    if (!question) throw new Error("Side question is empty");
+
+    const parentConv = await this.#requireConversation(sessionId);
+    const parentAgent = await parentConv.agent(BACKGROUND_CONTEXT);
+    const modelRef = this.config.subagentModel ?? parentAgent.model ?? this.#defaultModel;
+    const sideId = `btw-${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+
+    const sideConv = await this.harness.createConversation(
       {
-        type: "input",
-        content: text,
-        whenBusy: "steer",
+        ownership: { kind: "ownerless" },
+        agent: {
+          ...(modelRef ? { model: { ...modelRef } } : {}),
+          cwd: this.config.workspaceDir,
+        },
       },
       BACKGROUND_CONTEXT,
     );
+
+    await this.harness.commit(async (tx) => {
+      const agentDoc = await tx.doc(AgentDoc, sideConv.id);
+      if (modelRef) agentDoc.model = { ...modelRef };
+      agentDoc.instructions = BTW_INSTRUCTIONS;
+      agentDoc.tools = [...BTW_READONLY_TOOLS];
+      agentDoc.modelTools = [...BTW_READONLY_TOOLS];
+    }, BACKGROUND_CONTEXT);
+
+    const parentEntries = await this.#loadAllEntries(parentConv, 200);
+    const recent = this.#renderBtwContext(parentEntries);
+    let inProgress = "";
+    try {
+      const live = await this.harness.snapshot(LiveDoc, parentConv.id, BACKGROUND_CONTEXT);
+      const genMsg = live?.generation?.message as AssistantMessage | undefined;
+      if (genMsg) {
+        inProgress = extractTextAndThinking(genMsg).text.trim().slice(-2000);
+      }
+    } catch {
+      // context snapshot is optional
+    }
+    const prompt = [
+      "[Side question (/btw) — answer this without interrupting or changing the main task.]",
+      recent ? `Recent main conversation context:\n${recent}` : "",
+      inProgress ? `Current main response in progress:\n${inProgress}` : "",
+      `Side question: ${question}`,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    const watch = await sideConv.watch(BACKGROUND_CONTEXT, { min: 40, max: 100 });
+    const side: SideLaneState = {
+      id: sideId,
+      parentSessionId: sessionId,
+      parentConvId: parentConv.id,
+      convId: sideConv.id,
+      watch,
+      question,
+      answer: "",
+      status: "running",
+      startedAt: Date.now(),
+      aborted: false,
+    };
+    this.#sides.set(sideId, side);
+    watch.start(async (call) => {
+      if (call.kind !== "value") return;
+      this.#projectSideView(side, call.value);
+    });
+
+    try {
+      await this.#upsertBtwThread(parentConv.id, sideToThread(side));
+    } catch (err) {
+      this.#sides.delete(sideId);
+      await watch.stop().catch(() => {});
+      throw err;
+    }
+    this.#emit({
+      type: "btw.start",
+      session_id: sessionId,
+      payload: { side_id: sideId, question },
+    });
+
+    void this.#runSide(side, sideConv, prompt);
+    return { side_id: sideId };
+  }
+
+  /** Stop one /btw side question; the main turn is untouched. */
+  async stopBtw(sessionId: string, sideId: string): Promise<void> {
+    const side = this.#sides.get(sideId);
+    if (!side || side.parentSessionId !== sessionId) {
+      throw new Error(`Side question not found: ${sideId}`);
+    }
+    side.aborted = true;
+    const conv = await this.harness.conversation(side.convId, BACKGROUND_CONTEXT).catch(() => undefined);
+    if (conv) await conv.abort(BACKGROUND_CONTEXT).catch(() => {});
+    await this.#finishSide(side, "aborted", side.answer);
+  }
+
+  async #runSide(side: SideLaneState, conv: Conversation, prompt: string): Promise<void> {
+    try {
+      const submission = await conv.submit({ type: "input", content: prompt }, BACKGROUND_CONTEXT);
+      if (side.status !== "running" || side.aborted) {
+        await submission.abort(BACKGROUND_CONTEXT).catch(() => {});
+        return;
+      }
+      const settled = await submission.wait(BACKGROUND_CONTEXT);
+      if (side.status !== "running" || side.aborted) return;
+
+      if (settled.status === "done" && settled.type === "input") {
+        const page = await conv.entries(
+          { minEntryId: settled.answer, maxEntryId: settled.answer, order: "ascending" },
+          1,
+          undefined,
+          BACKGROUND_CONTEXT,
+        );
+        const ansEntry = page.items[0];
+        const ansMsg = ansEntry && AssistantEntry.is(ansEntry) ? (ansEntry.model?.[0] as AssistantMessage | undefined) : undefined;
+        const text = extractTextAndThinking(ansMsg).text;
+        await this.#finishSide(side, "completed", text || side.answer);
+      } else if (settled.status === "unanswered" && settled.reason === "aborted") {
+        await this.#finishSide(side, "aborted", side.answer);
+      } else {
+        const detail =
+          settled.status === "unanswered"
+            ? typeof settled.detail === "string" && settled.detail
+              ? settled.detail
+              : settled.reason
+            : "Side question failed";
+        await this.#finishSide(side, "failed", side.answer, detail);
+      }
+    } catch (err) {
+      if (side.status !== "running" || side.aborted) return;
+      await this.#finishSide(side, "failed", side.answer, err instanceof Error ? err.message : String(err)).catch(() => {});
+    }
+  }
+
+  #projectSideView(side: SideLaneState, view: ConversationView): void {
+    if (side.status !== "running" || side.aborted) return;
+    const live = view.docs[LiveDoc.definition.kind] as LiveState | undefined;
+    const genMsg = live?.generation?.message as AssistantMessage | undefined;
+    if (!genMsg) return;
+    const { text } = extractTextAndThinking(genMsg);
+    if (text.length > side.answer.length && text.startsWith(side.answer)) {
+      const delta = text.slice(side.answer.length);
+      side.answer = text;
+      this.#emit({
+        type: "btw.delta",
+        session_id: side.parentSessionId,
+        payload: { side_id: side.id, delta },
+      });
+    } else if (text.length > 0 && side.answer.length === 0) {
+      side.answer = text;
+      this.#emit({
+        type: "btw.delta",
+        session_id: side.parentSessionId,
+        payload: { side_id: side.id, delta: text },
+      });
+    }
+  }
+
+  async #finishSide(side: SideLaneState, status: BtwThread["status"], answer: string, error?: string): Promise<void> {
+    if (side.status !== "running") return;
+    side.status = status;
+    side.answer = answer;
+    side.error = error;
+    side.finishedAt = Date.now();
+    this.#sides.delete(side.id);
+    await side.watch.stop().catch(() => {});
+    await this.#upsertBtwThread(side.parentConvId, sideToThread(side)).catch(() => {});
+
+    if (status === "failed") {
+      this.#emit({
+        type: "btw.error",
+        session_id: side.parentSessionId,
+        payload: { side_id: side.id, message: error || "Side question failed" },
+      });
+    } else {
+      this.#emit({
+        type: "btw.done",
+        session_id: side.parentSessionId,
+        payload: { side_id: side.id, text: side.answer, status },
+      });
+    }
+  }
+
+  async #upsertBtwThread(parentConvId: ConversationId, thread: BtwThread): Promise<void> {
+    await this.harness.commit(async (tx) => {
+      const doc = await tx.doc(BtwDoc, parentConvId);
+      const idx = doc.items.findIndex((item) => item.id === thread.id);
+      if (idx >= 0) doc.items[idx] = { ...thread };
+      else doc.items.push({ ...thread });
+    }, BACKGROUND_CONTEXT);
+  }
+
+  #renderBtwContext(entries: EntryRecord[]): string {
+    const lines: string[] = [];
+    for (const entry of entries) {
+      let role: "User" | "Assistant" | undefined;
+      let text = "";
+      if (UserEntry.is(entry) || entry.kind === "gyr.steer") {
+        role = "User";
+        text = extractUserText(entry.model?.[0] as UserMessage | undefined);
+      } else if (AssistantEntry.is(entry)) {
+        role = "Assistant";
+        text = extractTextAndThinking(entry.model?.[0] as AssistantMessage | undefined).text;
+      }
+      text = text.trim();
+      if (!role || !text) continue;
+      lines.push(`${role}: ${text.length > 1200 ? `${text.slice(0, 1200)}…` : text}`);
+    }
+    const recent = lines.slice(-12).join("\n\n");
+    return recent.length > 8000 ? recent.slice(-8000) : recent;
   }
 
   async stopTurn(sessionId: string, subagentId?: string): Promise<void> {
@@ -1773,6 +2129,12 @@ export class GyrRuntime {
           payload: { session_id: sessionId, reason: "turn_done" },
         });
 
+        const sessionTitle = this.memory.getSessionMeta(sessionId)?.title || "New chat";
+        this.cron.emitEvent("session.completed", {
+          session_id: sessionId,
+          title: sessionTitle,
+        });
+
         // Background non-blocking memory capture, auto-titling, and Talaria push.
         const cheap = this.#cheapModel;
         if (userText.trim()) {
@@ -1899,7 +2261,7 @@ function projectTranscript(entries: EntryRecord[]): { items: TranscriptItem[]; l
   let lastUsage: Usage | undefined;
 
   for (const entry of entries) {
-    if (UserEntry.is(entry)) {
+    if (UserEntry.is(entry) || entry.kind === "gyr.steer") {
       const msg = entry.model?.[0] as UserMessage | undefined;
       const text = extractUserText(msg);
       const files = extractMediaPaths(text);
@@ -1908,6 +2270,7 @@ function projectTranscript(entries: EntryRecord[]): { items: TranscriptItem[]; l
         kind: "user",
         text,
         ...(files.length > 0 ? { files } : {}),
+        ...(entry.kind === "gyr.steer" ? { steered: true } : {}),
         timestamp: msg?.timestamp ?? Date.now(),
       });
     } else if (AssistantEntry.is(entry)) {

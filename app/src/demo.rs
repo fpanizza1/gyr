@@ -853,7 +853,7 @@ mod tests {
         for (reply, want) in [("[Docs](https://example.com/docs)", "https://example.com/docs"), ("www.example.org", "http://www.example.org")] {
             let mut rt = phone();
             let items = &mut rt.state.h.chats.get_mut("s1").unwrap().items;
-            items.push(crate::hermes::Item::User { text: "link?".into(), row_id: None, files: Vec::new() });
+            items.push(crate::hermes::Item::User { text: "link?".into(), row_id: None, files: Vec::new(), steer: false });
             items.push(crate::hermes::Item::Assistant { text: reply.into(), streaming: false });
             rt.invalidate();
             settle(&mut rt);
@@ -869,7 +869,7 @@ mod tests {
     fn inline_media_chips_render_and_start_downloads() {
         let mut rt = desktop(demo);
         let items = &mut rt.state.h.chats.get_mut("s1").unwrap().items;
-        items.push(crate::hermes::Item::User { text: "send the report".into(), row_id: None, files: Vec::new() });
+        items.push(crate::hermes::Item::User { text: "send the report".into(), row_id: None, files: Vec::new(), steer: false });
         items.push(crate::hermes::Item::Assistant {
             text: r#"Here is MEDIA:/home/user/quarterly-report.pdf and MEDIA:"/tmp/rack photo.png" (not `MEDIA:/tmp/code.txt`)."#.into(),
             streaming: false,
@@ -1170,6 +1170,105 @@ mod tests {
     }
 
     #[test]
+    fn steer_and_queue_while_running_are_distinct_and_queue_flushes_after_turn_done() {
+        let mut rt = desktop(demo);
+        let before = rt.state.h.chats["s1"].items.len();
+        assert!(rt.state.h.chats["s1"].running);
+
+        // Primary action while running is Steer.
+        let from = rt.state.h.sent.len();
+        rt.update(|s, tx| {
+            s.set_composer("use pnpm please".into());
+            s.send(tx);
+        });
+        let sent = calls(&rt, from);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1, "turn.steer");
+        assert_eq!(sent[0].2, json!({"session_id": "s1", "text": "use pnpm please"}));
+        assert_eq!(rt.state.h.chats["s1"].items.len(), before + 1);
+        assert!(matches!(
+            rt.state.h.chats["s1"].items.last(),
+            Some(crate::hermes::Item::User { text, steer: true, .. }) if text == "use pnpm please"
+        ));
+        // The server's echo does not duplicate the optimistic steered message.
+        rt.update(|s, _| event(s, "turn.steered", "s1", json!({"turn_id": "t-demo", "text": "use pnpm please"})));
+        assert_eq!(
+            rt.state.h.chats["s1"].items.iter().filter(|it| matches!(it, crate::hermes::Item::User { text, steer: true, .. } if text == "use pnpm please")).count(),
+            1
+        );
+
+        // Queue holds the follow-up in its own panel instead of sending it now.
+        rt.update(|s, _| s.set_composer("then run the tests".into()));
+        let from = rt.state.h.sent.len();
+        rt.update(|s, tx| s.send_queue(tx));
+        assert_eq!(rt.state.h.sent[from..].len(), 0, "queue waits for the running turn to finish");
+        assert_eq!(rt.state.h.chats["s1"].follow_ups.len(), 1);
+        settle(&mut rt);
+        assert!(rt.presented("queued-panel").is_some(), "queued follow-up panel visible");
+        assert!(text_shown(&rt, "then run the tests"));
+        assert!(text_shown(&rt, "Sends after this reply"));
+
+        // When the turn finishes, the queued follow-up becomes the next turn.
+        let before_flush = rt.state.h.sent.len();
+        rt.update(|s, _| event(s, "turn.done", "s1", json!({"turn_id": "t-demo", "text": "Done."})));
+        let flushed = calls(&rt, before_flush);
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].1, "turn.submit");
+        assert_eq!(flushed[0].2, json!({"session_id": "s1", "text": "then run the tests"}));
+        assert!(rt.state.h.chats["s1"].follow_ups.is_empty());
+        assert!(matches!(
+            rt.state.h.chats["s1"].items.last(),
+            Some(crate::hermes::Item::User { text, steer: false, .. }) if text == "then run the tests"
+        ));
+    }
+
+    #[test]
+    fn btw_runs_in_a_side_panel_outside_the_transcript_and_can_be_stopped() {
+        let mut rt = desktop(demo);
+        let before = rt.state.h.chats["s1"].items.len();
+        let from = rt.state.h.sent.len();
+        rt.update(|s, tx| {
+            s.set_composer("/btw what changed?".into());
+            s.send(tx);
+        });
+        let sent = calls(&rt, from);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1, "btw.ask");
+        assert_eq!(sent[0].2, json!({"session_id": "s1", "text": "what changed?"}));
+        assert_eq!(rt.state.h.chats["s1"].items.len(), before, "/btw stays out of the main transcript");
+
+        rt.update(|s, _| {
+            event(s, "btw.start", "s1", json!({"side_id": "btw-1", "question": "what changed?"}));
+            event(s, "btw.delta", "s1", json!({"side_id": "btw-1", "delta": "It is "}));
+            event(s, "btw.delta", "s1", json!({"side_id": "btw-1", "delta": "faster now."}));
+        });
+        settle(&mut rt);
+        let thread = &rt.state.h.chats["s1"].btw[0];
+        assert_eq!(thread.answer, "It is faster now.");
+        assert!(thread.running());
+        assert!(rt.presented("btw-panel").is_some(), "side panel visible");
+        assert!(rt.presented("btw-stop/btw-1").is_some(), "scoped Stop button visible");
+        assert!(text_shown(&rt, "what changed?"));
+        assert!(text_shown(&rt, "It is faster now."));
+
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| s.h.stop_btw("s1", "btw-1"));
+        let stopped = calls(&rt, from);
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].1, "btw.stop");
+        assert_eq!(stopped[0].2, json!({"session_id": "s1", "side_id": "btw-1"}));
+        rt.update(|s, _| event(s, "btw.done", "s1", json!({"side_id": "btw-1", "text": "It is ", "status": "aborted"})));
+        settle(&mut rt);
+        assert_eq!(rt.state.h.chats["s1"].btw[0].status, "aborted");
+        assert!(rt.find("btw-stop/btw-1").is_none());
+        assert_eq!(rt.state.h.chats["s1"].items.len(), before, "main transcript still untouched");
+
+        // Local slash completion offers /btw.
+        rt.update(|s, _| s.set_composer("/b".into()));
+        assert!(rt.state.h.slash.items.iter().any(|i| i.display == "/btw"));
+    }
+
+    #[test]
     fn fork_at_sends_atomic_session_fork_with_entry_id() {
         let mut rt = desktop(exchanges);
         let from = rt.state.h.sent.len();
@@ -1367,6 +1466,25 @@ mod tests {
                 let (x, _) = rt.find(key).unwrap_or_else(|| panic!("{key} on the phone"));
                 assert!((0.0..393.0).contains(&x), "{key} inside the screen");
             }
+        }
+    }
+
+    #[test]
+    fn the_phone_composer_fits_steer_queue_and_stop_while_running() {
+        let net = crate::net::Net::start(|_| {});
+        let mut rt = Runtime::new(crate::new_state(net, crate::config::Config::default()), crate::view, (393.0, 873.0), Env::new(true, 2.75));
+        rt.set_touch_controls(true);
+        rt.set_safe_area([28.0, 0.0, 24.0, 0.0]);
+        progress(&mut rt.state);
+        rt.state.list_open = false;
+        rt.state.composer = rune::TextEdit::new("use pnpm instead");
+        rt.state.composer.focused = true;
+        rt.state.composer_changed();
+        settle(&mut rt);
+        for key in ["attach", "composer", "composer-queue", "composer-action", "composer-stop"] {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} on the running phone composer"));
+            assert!((0.0..393.0).contains(&x), "{key} inside the screen horizontally (x={x})");
+            assert!((0.0..873.0).contains(&y), "{key} inside the screen vertically (y={y})");
         }
     }
 
@@ -1623,7 +1741,7 @@ mod tests {
         rt.update(|s, _| {
             let items = &mut s.h.chats.get_mut("c1").unwrap().items;
             items.push(crate::hermes::Item::Notice(long_notice.into()));
-            items.push(crate::hermes::Item::User { text: "Thanks, looks good!".into(), row_id: None, files: Vec::new() });
+            items.push(crate::hermes::Item::User { text: "Thanks, looks good!".into(), row_id: None, files: Vec::new(), steer: false });
         });
         settle(&mut rt);
 
@@ -1849,7 +1967,7 @@ mod tests {
             let mut cached = crate::hermes::Chat::default();
             cached.cached = true;
             cached.items = vec![
-                crate::hermes::Item::User { text: "old question".into(), row_id: None, files: Vec::new() },
+                crate::hermes::Item::User { text: "old question".into(), row_id: None, files: Vec::new(), steer: false },
                 crate::hermes::Item::Assistant { text: "old cached reply".into(), streaming: false },
             ];
             s.h.chats.insert("s2".into(), cached);
@@ -2100,5 +2218,203 @@ mod tests {
         settle(&mut rt);
         assert_eq!(rt.state.h.toast.as_ref().map(|t| t.id), Some(err_id), "stale timer cannot clear newer error toast after navigation");
         assert!(toast_live(&rt));
+    }
+
+    fn text_shown(rt: &Runtime<State>, needle: &str) -> bool {
+        rt.elements().into_iter().any(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains(needle)))
+    }
+
+    #[test]
+    fn automations_ui_strings_and_cards_show_badges_and_copy_hook_url() {
+        let mut rt = desktop(connected);
+        rt.update(|s, _| s.open_cron());
+        let list_id = rt.state.h.last_id();
+        answer(
+            &mut rt,
+            list_id,
+            json!({
+                "jobs": [
+                    {
+                        "id": "j-sched",
+                        "name": "Morning briefing",
+                        "schedule": "0 8 * * *",
+                        "prompt": "Brief me",
+                        "deliver_push": true,
+                        "enabled": true
+                    },
+                    {
+                        "id": "j-hook",
+                        "name": "GitHub PR hook",
+                        "trigger_type": "webhook",
+                        "trigger_summary": "POST /api/hooks/github-pr",
+                        "webhook_url": "/api/hooks/github-pr",
+                        "webhook_secret": "tok123",
+                        "cooldown_seconds": 30,
+                        "prompt": "Review incoming PR",
+                        "deliver_push": true,
+                        "enabled": true
+                    },
+                    {
+                        "id": "j-file",
+                        "name": "Invoice watcher",
+                        "trigger_type": "file_watch",
+                        "trigger_summary": "Watch ~/Downloads (.pdf)",
+                        "cooldown_seconds": 120,
+                        "prompt": "Process new PDF",
+                        "deliver_push": false,
+                        "enabled": true
+                    }
+                ]
+            }),
+        );
+
+        assert!(text_shown(&rt, "Automations"));
+        assert!(text_shown(&rt, "New automation"));
+        assert!(rt.presented("scheduled").is_some(), "sidebar row keeps 'scheduled' key");
+
+        assert!(rt.presented("trigger-badge/j-sched").is_some());
+        assert!(rt.presented("trigger-badge/j-hook").is_some());
+        assert!(rt.presented("trigger-badge/j-file").is_some());
+        assert!(text_shown(&rt, "Schedule"));
+        assert!(text_shown(&rt, "Webhook"));
+        assert!(text_shown(&rt, "File watch"));
+        assert!(text_shown(&rt, "POST /api/hooks/github-pr"));
+        assert!(text_shown(&rt, "cooldown 120s"));
+
+        assert!(rt.presented("copy-hook/j-hook").is_some(), "webhook job has Copy hook URL button");
+        assert!(rt.presented("copy-hook/j-sched").is_none(), "schedule job has no Copy hook URL button");
+        assert!(rt.presented("copy-hook/j-file").is_none(), "file watch job has no Copy hook URL button");
+
+        let p = at(&rt, "copy-hook/j-hook");
+        tap(&mut rt, p);
+        assert_eq!(rt.state.h.toast.as_ref().map(|t| t.text.as_str()), Some("Copied webhook URL"));
+        assert_eq!(
+            crate::full_webhook_url(&rt.state.cfg, &rt.state.h.cron.jobs[1]),
+            "http://homelab.lan:9130/api/hooks/github-pr?secret=tok123"
+        );
+    }
+
+    #[test]
+    fn automation_form_switches_triggers_and_submits_create_payload() {
+        let mut rt = desktop(connected);
+        rt.update(|s, _| s.open_cron());
+        let list_id = rt.state.h.last_id();
+        answer(&mut rt, list_id, json!({"jobs": []}));
+        assert!(text_shown(&rt, "No automations yet"));
+
+        rt.update(|s, _| s.cron_form.open = true);
+        settle(&mut rt);
+        assert!(rt.presented("cron-schedule").is_some(), "schedule field visible by default");
+        assert!(rt.presented("cron-check-cmd").is_some());
+        assert!(rt.presented("webhook-slug").is_none());
+
+        // Switch to Webhook trigger and submit.
+        let p = at(&rt, "trigger-webhook");
+        tap(&mut rt, p);
+        // Let the replaced trigger fields finish their exit fade before asserting absence.
+        for _ in 0..20 {
+            rt.frame(0.016);
+        }
+        assert!(rt.presented("cron-schedule").is_none(), "schedule hidden on webhook");
+        assert!(rt.presented("webhook-slug").is_some(), "webhook slug shown");
+        assert!(rt.presented("webhook-filter").is_some(), "webhook filter shown");
+
+        rt.update(|s, _| {
+            s.cron_form.name = rune::TextEdit::new("GitHub PR");
+            s.cron_form.webhook_slug = rune::TextEdit::new("github-pr");
+            s.cron_form.webhook_filter = rune::TextEdit::new("action=opened");
+            s.cron_form.prompt = rune::TextEdit::new("Summarize the PR");
+            s.cron_form.cooldown = rune::TextEdit::new("60");
+        });
+        settle(&mut rt);
+        let from = rt.state.h.sent.len();
+        let p = at(&rt, "cron-create");
+        tap(&mut rt, p);
+        let sent = calls(&rt, from);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1, "cron.create");
+        assert_eq!(
+            sent[0].2,
+            json!({
+                "name": "GitHub PR",
+                "trigger_type": "webhook",
+                "trigger_config": {"slug": "github-pr", "filter": "action=opened"},
+                "schedule": "",
+                "prompt": "Summarize the PR",
+                "check_cmd": "",
+                "script_only": false,
+                "cooldown_seconds": 60,
+                "deliver_push": true
+            })
+        );
+        // Simulate success reply to clear the form.
+        answer(&mut rt, sent[0].0, json!({"id": "new-1"}));
+        assert!(!rt.state.cron_form.open);
+
+        // Switch to URL watch trigger and verify fields + payload.
+        rt.update(|s, _| s.cron_form.open = true);
+        settle(&mut rt);
+        let p = at(&rt, "trigger-http_watch");
+        tap(&mut rt, p);
+        assert!(rt.presented("http-url").is_some());
+        assert!(rt.presented("http-interval").is_some());
+        assert!(rt.presented("http-mode").is_some());
+        rt.update(|s, _| {
+            s.cron_form.name = rune::TextEdit::new("Blog feed");
+            s.cron_form.http_url = rune::TextEdit::new("https://example.com/feed.xml");
+            s.cron_form.http_mode = 1; // rss
+            s.cron_form.prompt = rune::TextEdit::new("Digest new posts");
+            s.cron_form.cooldown = rune::TextEdit::new("300");
+            s.cron_form.notify_phone = false;
+        });
+        settle(&mut rt);
+        let from2 = rt.state.h.sent.len();
+        let p = at(&rt, "cron-create");
+        tap(&mut rt, p);
+        let sent2 = calls(&rt, from2);
+        assert_eq!(sent2.len(), 1);
+        assert_eq!(sent2[0].1, "cron.create");
+        assert_eq!(
+            sent2[0].2,
+            json!({
+                "name": "Blog feed",
+                "trigger_type": "http_watch",
+                "trigger_config": {"url": "https://example.com/feed.xml", "interval_seconds": 900, "mode": "rss"},
+                "schedule": "",
+                "prompt": "Digest new posts",
+                "check_cmd": "",
+                "script_only": false,
+                "cooldown_seconds": 300,
+                "deliver_push": false
+            })
+        );
+    }
+
+    #[test]
+    fn automation_form_validates_email_and_normalizes_file_extensions() {
+        let mut f = crate::CronForm::default();
+        f.prompt = rune::TextEdit::new("Check");
+
+        // Email requires host, username, and password.
+        f.trigger = crate::TriggerKind::Email;
+        assert!(!f.is_ready());
+        f.email_host = rune::TextEdit::new("imap.gmail.com");
+        assert!(!f.is_ready());
+        f.email_username = rune::TextEdit::new("me@example.com");
+        assert!(!f.is_ready());
+        f.email_password = rune::TextEdit::new("app-pw");
+        assert!(f.is_ready());
+
+        // File watch trims and ensures leading dot on extensions.
+        f.trigger = crate::TriggerKind::FileWatch;
+        f.file_path = rune::TextEdit::new("/home/admin/Downloads");
+        f.file_extensions = rune::TextEdit::new(".pdf, csv , txt");
+        assert!(f.is_ready());
+        let req = f.to_request();
+        assert_eq!(req.trigger_type, "file_watch");
+        assert_eq!(
+            req.trigger_config,
+            json!({"path": "/home/admin/Downloads", "extensions": [".pdf", ".csv", ".txt"], "recursive": false})
+        );
     }
 }

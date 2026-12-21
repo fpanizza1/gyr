@@ -62,7 +62,12 @@ pub struct CachedChat {
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind")]
 pub enum CachedItem {
-    User { text: String, files: Vec<String> },
+    User {
+        text: String,
+        files: Vec<String>,
+        #[serde(default)]
+        steer: bool,
+    },
     Assistant { text: String },
     Tool { id: String, name: String, context: String, summary: String },
     Command { text: String, output: String, error: bool, turn: bool },
@@ -119,7 +124,7 @@ fn clip(s: &str) -> String {
 /// still streaming, a tool or command still running, an approval or question).
 fn item(i: &Item) -> Option<CachedItem> {
     Some(match i {
-        Item::User { text, files, .. } => CachedItem::User { text: clip(text), files: files.clone() },
+        Item::User { text, files, steer, .. } => CachedItem::User { text: clip(text), files: files.clone(), steer: *steer },
         Item::Assistant { streaming: true, .. } => return None,
         Item::Assistant { text, .. } => CachedItem::Assistant { text: clip(text) },
         Item::Tool { done: false, .. } => return None,
@@ -140,7 +145,7 @@ fn item(i: &Item) -> Option<CachedItem> {
 fn unitem(i: CachedItem) -> Option<Item> {
     Some(match i {
         // A stored row id may be stale by the time it is shown again: the resume brings fresh ones.
-        CachedItem::User { text, files } => Item::User { text, row_id: None, files },
+        CachedItem::User { text, files, steer } => Item::User { text, row_id: None, files, steer },
         CachedItem::Assistant { text } => Item::Assistant { text, streaming: false },
         CachedItem::Tool { name, context, summary, .. }
             if name.trim().is_empty() && context.trim().is_empty() && summary.trim().is_empty() =>
@@ -265,12 +270,12 @@ mod tests {
         h.set_activity("a", 500.0);
         let mut chat = Chat::default();
         chat.items = vec![
-            Item::User { text: "hi".into(), row_id: Some(7), files: vec!["x.png".into()] },
+            Item::User { text: "hi".into(), row_id: Some(7), files: vec!["x.png".into()], steer: false },
             Item::Assistant { text: "hello".into(), streaming: false },
             Item::Tool { id: "t1".into(), name: "terminal".into(), context: "ls".into(), summary: String::new(), done: true },
             Item::Command { text: "/usage".into(), output: "42".into(), error: false, done: true, turn: false },
             Item::Error("boom".into()),
-            Item::User { text: "more".into(), row_id: Some(8), files: Vec::new() },
+            Item::User { text: "more".into(), row_id: Some(8), files: Vec::new(), steer: false },
             Item::Tool { id: "t2".into(), name: "web".into(), context: String::new(), summary: String::new(), done: false },
             Item::Assistant { text: "half a rep".into(), streaming: true },
         ];
@@ -300,7 +305,7 @@ mod tests {
         assert_eq!(chat.model, Some(("anthropic".into(), "claude".into())));
         // The streaming reply and the running tool are left out; the rest comes back finished.
         assert_eq!(chat.items.len(), 6);
-        assert!(matches!(&chat.items[0], Item::User { text, row_id: None, files } if text == "hi" && files == &["x.png"]));
+        assert!(matches!(&chat.items[0], Item::User { text, row_id: None, files, .. } if text == "hi" && files == &["x.png"]));
         assert!(matches!(&chat.items[1], Item::Assistant { text, streaming: false } if text == "hello"));
         assert!(matches!(&chat.items[2], Item::Tool { name, done: true, .. } if name == "terminal"));
         assert!(matches!(&chat.items[3], Item::Command { output, done: true, .. } if output == "42"));
@@ -407,7 +412,13 @@ mod tests {
 
         let c = snapshot(&h, "k");
         assert_eq!(c.sessions.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["a", "c"]);
-        assert_eq!(c.chats[0].items, [CachedItem::User { text: "fresh".into(), files: Vec::new() }, CachedItem::Assistant { text: "answer".into() }]);
+        assert_eq!(
+            c.chats[0].items,
+            [
+                CachedItem::User { text: "fresh".into(), files: Vec::new(), steer: false },
+                CachedItem::Assistant { text: "answer".into() }
+            ]
+        );
 
         // Loading a stale cache over a listed chat list changes nothing.
         assert_eq!(apply(&mut h, snapshot(&seeded(), "k")), None);

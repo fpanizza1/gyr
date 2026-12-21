@@ -108,8 +108,9 @@ pub fn channel_label(source: &str) -> String {
 
 pub enum Item {
     /// What the user sent, paired with a synthetic local `row_id` that maps to Gyr's real
-    /// `entry_id: String` via `Chat::entry_ids`.
-    User { text: String, row_id: Option<i64>, files: Vec<String> },
+    /// `entry_id: String` via `Chat::entry_ids`. `steer` marks guidance injected into the
+    /// running turn rather than a new exchange.
+    User { text: String, row_id: Option<i64>, files: Vec<String>, steer: bool },
     Assistant { text: String, streaming: bool },
     Tool { id: String, name: String, context: String, summary: String, done: bool },
     /// A client-side slash command (e.g. `/stop`) and its output.
@@ -186,12 +187,19 @@ struct Outgoing {
     error: Option<String>,
 }
 
-/// A message waiting its turn to go out.
+/// A message waiting its turn to go out (draft creation, session load, or upload).
 struct Queued {
     text: String,
     files: Vec<Attachment>,
     command: bool,
     from: Option<String>,
+}
+
+/// A follow-up the user queued while a turn is running; it is sent as the next turn.
+pub struct FollowUp {
+    pub id: u64,
+    pub text: String,
+    pub files: Vec<Attachment>,
 }
 
 /// A message the connection dropped under, before the backend confirmed it.
@@ -231,6 +239,23 @@ impl Subagent {
     }
 }
 
+/// A `/btw` side question and its streamed answer, kept out of the main transcript.
+#[derive(Clone, Debug)]
+pub struct BtwThread {
+    pub id: String,
+    pub question: String,
+    pub answer: String,
+    /// `running` until done: then `completed`, `aborted`, or `failed`.
+    pub status: String,
+    pub error: String,
+}
+
+impl BtwThread {
+    pub fn running(&self) -> bool {
+        self.status == "running"
+    }
+}
+
 #[derive(Default)]
 pub struct Chat {
     /// Kept for UI compatibility; in Gyr this always equals the permanent `session_id` once loaded.
@@ -242,6 +267,10 @@ pub struct Chat {
     pub activity: Option<String>,
     pub unread: bool,
     queued: Vec<Queued>,
+    /// Follow-ups queued while this chat's turn is running.
+    pub follow_ups: Vec<FollowUp>,
+    /// `/btw` side questions for this chat, separate from `items`.
+    pub btw: Vec<BtwThread>,
     lost: Vec<Lost>,
     /// The model this chat runs on, `(provider, model)`.
     pub model: Option<(String, String)>,
@@ -376,6 +405,29 @@ impl Chat {
         }
     }
 
+    fn upsert_btw(&mut self, raw: &Value) {
+        let id = str_of(raw, "id");
+        if id.is_empty() {
+            return;
+        }
+        let question = str_of(raw, "question");
+        let answer = str_of(raw, "answer");
+        let status = non_empty(str_of(raw, "status")).unwrap_or_else(|| "completed".into());
+        let error = str_of(raw, "error");
+        if let Some(existing) = self.btw.iter_mut().find(|t| t.id == id) {
+            if !question.is_empty() {
+                existing.question = question;
+            }
+            if !answer.is_empty() {
+                existing.answer = answer;
+            }
+            existing.status = status;
+            existing.error = error;
+        } else {
+            self.btw.push(BtwThread { id, question, answer, status, error });
+        }
+    }
+
     fn upsert_subagent(&mut self, sa: &Value) {
         let id = non_empty(str_of(sa, "id"))
             .or_else(|| non_empty(str_of(sa, "conversation_id")))
@@ -426,7 +478,7 @@ impl Chat {
             self.items.push(match (&q.from, q.command) {
                 (Some(from), _) => Item::Command { text: from.clone(), output: String::new(), error: false, done: true, turn: true },
                 (None, true) => Item::Command { text: q.text.clone(), output: String::new(), error: false, done: false, turn: false },
-                (None, false) => Item::User { text: q.text.clone(), row_id: None, files: q.files.iter().map(|f| f.name.clone()).collect() },
+                (None, false) => Item::User { text: q.text.clone(), row_id: None, files: q.files.iter().map(|f| f.name.clone()).collect(), steer: false },
             });
         }
     }
@@ -515,6 +567,17 @@ pub fn is_command(text: &str) -> bool {
     t.starts_with('/') && !t.starts_with("//") && t.len() > 1 && !t[1..].starts_with(char::is_whitespace)
 }
 
+/// If `text` is a `/btw <question>` command, returns the question text (possibly empty).
+fn btw_question(text: &str) -> Option<&str> {
+    let t = text.trim();
+    let rest = t.strip_prefix('/')?;
+    let (cmd, args) = match rest.find(char::is_whitespace) {
+        Some(i) => (&rest[..i], rest[i..].trim()),
+        None => (rest, ""),
+    };
+    cmd.eq_ignore_ascii_case("btw").then_some(args)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Conn {
     Idle,
@@ -528,7 +591,10 @@ enum Pending {
     SessionGet(String),
     Create,
     Submit { chat: String, text: String, typed: String },
-    Stop,
+    Steer { chat: String, text: String },
+    Stop { chat: String },
+    BtwAsk,
+    BtwStop,
     Title { id: String },
     Archive { id: String, archived: bool },
     Search(String),
@@ -587,6 +653,25 @@ pub struct CronJob {
     pub last_run: String,
     pub last_status: String,
     pub last_error: String,
+    pub trigger_type: String,
+    pub trigger_summary: String,
+    pub cooldown_seconds: u64,
+    pub webhook_url: String,
+    pub webhook_secret: String,
+    pub script_only: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct CreateAutomation {
+    pub name: String,
+    pub trigger_type: String,
+    pub trigger_config: Value,
+    pub schedule: String,
+    pub prompt: String,
+    pub check_cmd: String,
+    pub script_only: bool,
+    pub cooldown_seconds: u64,
+    pub deliver_push: bool,
 }
 
 #[derive(Default)]
@@ -717,6 +802,7 @@ pub struct Hermes {
     pub slash: Slash,
     pub prefill: Option<String>,
     pub unsent: Option<String>,
+    follow_up_seq: u64,
     pub cache_dirty: bool,
     #[cfg(test)]
     pub sent: Vec<Value>,
@@ -851,6 +937,7 @@ impl Hermes {
             slash: Slash::default(),
             prefill: None,
             unsent: None,
+            follow_up_seq: 0,
             cache_dirty: false,
             #[cfg(test)]
             sent: Vec::new(),
@@ -975,13 +1062,24 @@ impl Hermes {
         self.send_with(text, Vec::new());
     }
 
+    /// Sends a normal message when idle, or queues it as a follow-up when a turn is running.
     pub fn send_with(&mut self, text: String, files: Vec<Attachment>) {
         let text = text.trim().to_owned();
         if text.is_empty() && files.is_empty() {
             return;
         }
         let key = self.selected.clone().unwrap_or_default();
+        if files.is_empty() {
+            if let Some(question) = btw_question(&text) {
+                self.ask_btw(&key, question);
+                return;
+            }
+        }
         let command = files.is_empty() && is_command(&text);
+        if !command && self.chats.get(&key).is_some_and(|c| c.runtime_id.is_some() && c.running) {
+            self.queue_follow_up(&key, text, files);
+            return;
+        }
         let chat = self.chats.entry(key.clone()).or_default();
         if command {
             chat.items.push(Item::Command { text: text.clone(), output: String::new(), error: false, done: false, turn: false });
@@ -990,6 +1088,7 @@ impl Hermes {
                 text: text.clone(),
                 row_id: None,
                 files: files.iter().map(|f| f.name.clone()).collect(),
+                steer: false,
             });
             chat.running = true;
             chat.activity = Some(if files.is_empty() { "Sending…".into() } else { "Uploading…".into() });
@@ -1019,6 +1118,135 @@ impl Hermes {
         } else if !chat.loading {
             self.load_session(&key);
         }
+    }
+
+    /// Steers the running turn with guidance; commands still run immediately, and if nothing is
+    /// running (or the message has attachments) it falls back to a normal/queued send.
+    pub fn steer_with(&mut self, text: String, files: Vec<Attachment>) {
+        let text = text.trim().to_owned();
+        if text.is_empty() && files.is_empty() {
+            return;
+        }
+        let key = self.selected.clone().unwrap_or_default();
+        if files.is_empty() && (btw_question(&text).is_some() || is_command(&text)) {
+            self.send_with(text, files);
+            return;
+        }
+        let can_steer = files.is_empty()
+            && self.chats.get(&key).is_some_and(|c| c.runtime_id.is_some() && c.running);
+        if !can_steer {
+            self.queue_with(text, files);
+            return;
+        }
+        if let Some(chat) = self.chats.get_mut(&key) {
+            chat.items.push(Item::User { text: text.clone(), row_id: None, files: Vec::new(), steer: true });
+        }
+        self.call(
+            "turn.steer",
+            json!({"session_id": key, "text": text.clone()}),
+            Pending::Steer { chat: key.clone(), text },
+        );
+        self.bump(&key);
+    }
+
+    /// Queues a follow-up for the next turn, or sends immediately when nothing is running.
+    pub fn queue_with(&mut self, text: String, files: Vec<Attachment>) {
+        let text = text.trim().to_owned();
+        if text.is_empty() && files.is_empty() {
+            return;
+        }
+        let key = self.selected.clone().unwrap_or_default();
+        if files.is_empty() && (btw_question(&text).is_some() || is_command(&text)) {
+            self.send_with(text, files);
+            return;
+        }
+        let busy = self
+            .chats
+            .get(&key)
+            .is_some_and(|c| c.runtime_id.is_some() && (c.running || c.outgoing.is_some()));
+        if busy {
+            self.queue_follow_up(&key, text, files);
+        } else {
+            self.send_with(text, files);
+        }
+    }
+
+    fn queue_follow_up(&mut self, key: &str, text: String, files: Vec<Attachment>) {
+        self.follow_up_seq += 1;
+        let id = self.follow_up_seq;
+        self.chats
+            .entry(key.to_owned())
+            .or_default()
+            .follow_ups
+            .push(FollowUp { id, text, files });
+    }
+
+    pub fn cancel_follow_up(&mut self, chat: &str, id: u64) {
+        if let Some(c) = self.chats.get_mut(chat) {
+            c.follow_ups.retain(|q| q.id != id);
+        }
+    }
+
+    fn flush_follow_ups(&mut self, key: &str) {
+        if self.held(key) {
+            return;
+        }
+        let next = {
+            let Some(chat) = self.chats.get_mut(key) else { return };
+            if chat.runtime_id.is_none()
+                || chat.running
+                || chat.outgoing.is_some()
+                || chat.follow_ups.is_empty()
+            {
+                return;
+            }
+            chat.follow_ups.remove(0)
+        };
+        if let Some(chat) = self.chats.get_mut(key) {
+            chat.items.push(Item::User {
+                text: next.text.clone(),
+                row_id: None,
+                files: next.files.iter().map(|f| f.name.clone()).collect(),
+                steer: false,
+            });
+            chat.running = true;
+            chat.activity = Some(if next.files.is_empty() { "Sending…".into() } else { "Uploading…".into() });
+            chat.subagents.retain(Subagent::running);
+        }
+        self.submit(key, next.text, next.files);
+        self.bump(key);
+    }
+
+    /// Starts a /btw side question without touching the main transcript.
+    pub fn ask_btw(&mut self, chat: &str, question: &str) {
+        let question = question.trim();
+        if question.is_empty() {
+            self.toast("Use /btw followed by a question", true);
+            return;
+        }
+        if self.conn != Conn::Connected {
+            return;
+        }
+        let has_chat = self.chats.get(chat).is_some_and(|c| c.runtime_id.is_some());
+        if !has_chat {
+            if chat == DRAFT || chat.is_empty() {
+                self.toast("/btw needs an open chat — send a message first", true);
+            }
+            return;
+        }
+        self.call(
+            "btw.ask",
+            json!({"session_id": chat, "text": question}),
+            Pending::BtwAsk,
+        );
+    }
+
+    pub fn stop_btw(&mut self, chat: &str, side_id: &str) {
+        self.call(
+            "btw.stop",
+            json!({"session_id": chat, "side_id": side_id}),
+            Pending::BtwStop,
+        );
     }
 
     fn create_session_for_draft(&mut self) {
@@ -1147,11 +1375,39 @@ impl Hermes {
         );
     }
 
-    /// Gyr v1 does not expose server-side slash command completion.
-    pub fn complete_slash(&mut self, _text: &str) {
+    /// Local slash completion for Gyr v1's client-side commands.
+    pub fn complete_slash(&mut self, text: &str) {
         self.slash.items.clear();
         self.slash.query.clear();
         self.slash.want.clear();
+        self.slash.replace_from = 0;
+        if !text.starts_with('/') || text.starts_with("//") || text.contains('\n') || text[1..].contains(char::is_whitespace) {
+            return;
+        }
+        let token = text.trim_start_matches('/').to_lowercase();
+        let all = [
+            SlashItem {
+                text: "/btw ".into(),
+                display: "/btw".into(),
+                meta: "Ask a side question without interrupting".into(),
+                kind: "command".into(),
+            },
+            SlashItem {
+                text: "/stop".into(),
+                display: "/stop".into(),
+                meta: "Stop the current reply".into(),
+                kind: "command".into(),
+            },
+        ];
+        let items: Vec<SlashItem> = all
+            .into_iter()
+            .filter(|i| i.display.trim_start_matches('/').starts_with(&token))
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        self.slash.query = text.to_owned();
+        self.slash.items = items;
     }
 
     /// Stops the reply in the open chat.
@@ -1164,7 +1420,7 @@ impl Hermes {
         if chat == DRAFT {
             return;
         }
-        self.call("turn.stop", json!({"session_id": chat}), Pending::Stop);
+        self.call("turn.stop", json!({"session_id": chat}), Pending::Stop { chat: chat.to_owned() });
     }
 
     pub fn answer_approval(&mut self, chat: &str, index: usize, choice: &str) {
@@ -1226,7 +1482,12 @@ impl Hermes {
     pub fn can_rewrite(&self, chat: &str) -> bool {
         self.conn == Conn::Connected
             && self.chats.get(chat).is_some_and(|c| {
-                c.runtime_id.is_some() && !c.running && !c.rewinding && !c.loading && c.queued.is_empty()
+                c.runtime_id.is_some()
+                    && !c.running
+                    && !c.rewinding
+                    && !c.loading
+                    && c.queued.is_empty()
+                    && c.follow_ups.is_empty()
             })
     }
 
@@ -1256,7 +1517,7 @@ impl Hermes {
         if let Some(chat) = self.chats.get_mut(chat_id) {
             let turn = chat.turns_through(index).saturating_sub(1);
             chat.cut_at_turn(turn);
-            chat.items.push(Item::User { text: text.clone(), row_id: None, files: Vec::new() });
+            chat.items.push(Item::User { text: text.clone(), row_id: None, files: Vec::new(), steer: false });
             chat.running = true;
             chat.activity = Some("Sending…".into());
         }
@@ -1504,23 +1765,48 @@ impl Hermes {
         }
     }
 
-    pub fn cron_add(&mut self, name: &str, schedule: &str, prompt: &str, deliver: &str) {
+    pub fn cron_add_automation(&mut self, req: CreateAutomation) {
         self.cron.adding = true;
         self.cron.add_error = None;
+        let trigger_type = non_empty(req.trigger_type).unwrap_or_else(|| "schedule".into());
+        let trigger_config = if req.trigger_config.is_object() {
+            req.trigger_config
+        } else {
+            json!({})
+        };
+        self.call(
+            "cron.create",
+            json!({
+                "name": req.name.trim(),
+                "trigger_type": trigger_type,
+                "trigger_config": trigger_config,
+                "schedule": req.schedule.trim(),
+                "prompt": req.prompt.trim(),
+                "check_cmd": req.check_cmd.trim(),
+                "script_only": req.script_only,
+                "cooldown_seconds": req.cooldown_seconds,
+                "deliver_push": req.deliver_push,
+            }),
+            Pending::CronAdd,
+        );
+    }
+
+    pub fn cron_add(&mut self, name: &str, schedule: &str, prompt: &str, deliver: &str) {
         let deliver_push = deliver.trim().is_empty()
             || deliver
                 .split(',')
                 .any(|d| d.trim().eq_ignore_ascii_case(DELIVER_HERE));
-        self.call(
-            "cron.create",
-            json!({
-                "name": name.trim(),
-                "schedule": schedule.trim(),
-                "prompt": prompt.trim(),
-                "deliver_push": deliver_push,
-            }),
-            Pending::CronAdd,
-        );
+        self.cron_add_automation(CreateAutomation {
+            name: name.to_owned(),
+            trigger_type: "schedule".into(),
+            trigger_config: json!({}),
+            schedule: schedule.to_owned(),
+            prompt: prompt.to_owned(),
+            check_cmd: String::new(),
+            script_only: false,
+            cooldown_seconds: 0,
+            deliver_push,
+        });
     }
 
     pub fn cron_deliver_here(&mut self, job: &str) {
@@ -2053,6 +2339,12 @@ impl Hermes {
                             chat.upsert_subagent(sa);
                         }
                     }
+                    if let Some(btw) = r.get("btw").and_then(Value::as_array) {
+                        chat.btw.clear();
+                        for thread in btw {
+                            chat.upsert_btw(thread);
+                        }
+                    }
                     if let Some(ctx) = r.get("context") {
                         chat.set_context(ctx);
                     }
@@ -2076,6 +2368,7 @@ impl Hermes {
                     self.unsent = Some(missing);
                 }
                 self.flush_queued(&id);
+                self.flush_follow_ups(&id);
             }
             Pending::Create => {
                 let session = r.get("session").cloned().unwrap_or(Value::Null);
@@ -2117,6 +2410,7 @@ impl Hermes {
                     self.selected = Some(id.clone());
                 }
                 self.flush_queued(&id);
+                self.flush_follow_ups(&id);
             }
             Pending::Submit { chat, .. } => {
                 if let Some(c) = self.chats.get_mut(&chat) {
@@ -2229,7 +2523,7 @@ impl Hermes {
                 if r.get("skipped").and_then(Value::as_bool) == Some(true) {
                     self.toast("Check command skipped the run", false);
                 } else {
-                    self.toast("Scheduled task ran", false);
+                    self.toast("Automation ran", false);
                 }
                 self.cron_refresh();
                 self.refresh_list();
@@ -2383,7 +2677,17 @@ impl Hermes {
                 self.refresh_list();
             }
             Pending::PushRegister => self.push_state = PushState::On,
-            Pending::SubagentAct { .. } | Pending::Stop | Pending::Ignore => {}
+            Pending::Stop { chat } => {
+                if let Some(c) = self.chats.get_mut(&chat) {
+                    c.seal_assistant();
+                    c.running = false;
+                    c.activity = None;
+                    c.turn_id = None;
+                }
+                self.flush_follow_ups(&chat);
+            }
+            Pending::Steer { .. } | Pending::BtwAsk | Pending::BtwStop => {}
+            Pending::SubagentAct { .. } | Pending::Ignore => {}
         }
     }
 
@@ -2408,6 +2712,28 @@ impl Hermes {
             Pending::SessionGet(id) => push(self, &id, format!("Couldn't open this chat: {msg}")),
             Pending::Create => push(self, DRAFT, format!("Couldn't start a chat: {msg}")),
             Pending::Submit { chat, .. } => push(self, &chat, msg),
+            Pending::Steer { chat, text } => {
+                if let Some(c) = self.chats.get_mut(&chat) {
+                    if let Some(pos) = c.items.iter().rposition(|it| {
+                        matches!(it, Item::User { text: t, steer: true, row_id: None, .. } if t == &text)
+                    }) {
+                        c.items.remove(pos);
+                    }
+                }
+                self.toast(format!("Couldn't steer the running turn; queued instead: {msg}"), true);
+                self.queue_follow_up(&chat, text, Vec::new());
+                self.flush_follow_ups(&chat);
+            }
+            Pending::BtwAsk => self.toast(format!("Couldn't start /btw: {msg}"), true),
+            Pending::BtwStop => self.toast(format!("Couldn't stop the side question: {msg}"), true),
+            Pending::Stop { chat } => {
+                if let Some(c) = self.chats.get_mut(&chat) {
+                    c.running = false;
+                    c.activity = None;
+                    c.turn_id = None;
+                }
+                self.toast(format!("Couldn't stop the reply: {msg}"), true);
+            }
             Pending::Edit { chat, text } => {
                 self.unsent = Some(text);
                 self.toast(format!("Couldn't edit the message: {msg}"), true);
@@ -2499,7 +2825,6 @@ impl Hermes {
             Pending::PushRegister => {
                 self.push_state = if msg.starts_with("HTTP 404") { PushState::NoPlugin } else { PushState::Failed(msg) };
             }
-            Pending::Stop => self.toast(format!("Couldn't stop the reply: {msg}"), true),
             Pending::Ignore => {}
         }
     }
@@ -2636,6 +2961,7 @@ impl Hermes {
         let selected = self.selected.as_deref() == Some(key.as_str());
         let mut bumped = false;
         let mut completed = false;
+        let mut flush_follow_ups = false;
         let mut notice: Option<(String, String, String)> = None;
 
         {
@@ -2742,6 +3068,71 @@ impl Hermes {
                         chat.upsert_subagent(sa);
                     }
                 }
+                "turn.steered" => {
+                    let text = str_of(&payload, "text");
+                    if !text.is_empty() {
+                        let already = chat.items.iter().rev().any(|it| {
+                            matches!(it, Item::User { text: t, steer: true, .. } if t == &text)
+                        });
+                        if !already {
+                            chat.items.push(Item::User {
+                                text,
+                                row_id: None,
+                                files: Vec::new(),
+                                steer: true,
+                            });
+                        }
+                        bumped = true;
+                    }
+                }
+                "btw.start" => {
+                    let id = str_of(&payload, "side_id");
+                    if !id.is_empty() {
+                        let question = str_of(&payload, "question");
+                        if let Some(t) = chat.btw.iter_mut().find(|t| t.id == id) {
+                            t.question = question;
+                            t.answer.clear();
+                            t.error.clear();
+                            t.status = "running".into();
+                        } else {
+                            chat.btw.push(BtwThread {
+                                id,
+                                question,
+                                answer: String::new(),
+                                status: "running".into(),
+                                error: String::new(),
+                            });
+                        }
+                        bumped = true;
+                    }
+                }
+                "btw.delta" => {
+                    let id = str_of(&payload, "side_id");
+                    let delta = str_of(&payload, "delta");
+                    if let Some(t) = chat.btw.iter_mut().find(|t| t.id == id) {
+                        t.answer.push_str(&delta);
+                        t.status = "running".into();
+                    }
+                }
+                "btw.done" => {
+                    let id = str_of(&payload, "side_id");
+                    if let Some(t) = chat.btw.iter_mut().find(|t| t.id == id) {
+                        let text = str_of(&payload, "text");
+                        if !text.is_empty() {
+                            t.answer = text;
+                        }
+                        t.status = non_empty(str_of(&payload, "status")).unwrap_or_else(|| "completed".into());
+                        bumped = true;
+                    }
+                }
+                "btw.error" => {
+                    let id = str_of(&payload, "side_id");
+                    if let Some(t) = chat.btw.iter_mut().find(|t| t.id == id) {
+                        t.status = "failed".into();
+                        t.error = non_empty(str_of(&payload, "message")).unwrap_or_else(|| "Side question failed".into());
+                        bumped = true;
+                    }
+                }
                 "prompt.requested" => {
                     let prompt_id = str_of(&payload, "prompt_id");
                     let pkind = str_of(&payload, "kind");
@@ -2816,6 +3207,7 @@ impl Hermes {
                     notice = Some((key.clone(), String::new(), reply.unwrap_or_else(|| "Finished".into())));
                     bumped = true;
                     completed = true;
+                    flush_follow_ups = true;
                 }
                 "turn.error" => {
                     if chat.is_stale_turn(&payload) {
@@ -2832,6 +3224,7 @@ impl Hermes {
                     chat.running = false;
                     chat.activity = None;
                     chat.turn_id = None;
+                    flush_follow_ups = true;
                 }
                 _ => return,
             }
@@ -2846,6 +3239,9 @@ impl Hermes {
         if completed {
             self.cache_dirty = true;
             self.retry_push();
+        }
+        if flush_follow_ups {
+            self.flush_follow_ups(&key);
         }
     }
 }
@@ -2866,7 +3262,8 @@ fn hydrate_transcript(chat: &mut Chat, items: &[Value]) {
                     .map(|a| a.iter().filter_map(|v| v.as_str().map(file_basename)).collect())
                     .unwrap_or_default();
                 let row_id = (!entry_id.is_empty()).then(|| chat.alloc_entry_id(&entry_id));
-                chat.items.push(Item::User { text, row_id, files });
+                let steer = raw.get("steered").and_then(Value::as_bool).unwrap_or(false);
+                chat.items.push(Item::User { text, row_id, files, steer });
                 if !entry_id.is_empty() {
                     chat.item_entry_ids.insert(idx, entry_id);
                 }
@@ -2987,6 +3384,7 @@ fn parse_clarify(prompt_id: &str, data: &Value) -> Clarify {
 
 fn cron_job(j: &Value) -> CronJob {
     let deliver_push = j.get("deliver_push").and_then(Value::as_bool).unwrap_or(false);
+    let trigger_type = non_empty(str_of(j, "trigger_type")).unwrap_or_else(|| "schedule".into());
     CronJob {
         id: non_empty(str_of(j, "id")).unwrap_or_else(|| str_of(j, "job_id")),
         name: str_of(j, "name"),
@@ -2998,6 +3396,12 @@ fn cron_job(j: &Value) -> CronJob {
         last_run: format_timestamp(j.get("last_run_at")),
         last_status: str_of(j, "last_status"),
         last_error: str_of(j, "last_error"),
+        trigger_type,
+        trigger_summary: str_of(j, "trigger_summary"),
+        cooldown_seconds: j.get("cooldown_seconds").and_then(Value::as_u64).unwrap_or(0),
+        webhook_url: str_of(j, "webhook_url"),
+        webhook_secret: str_of(j, "webhook_secret"),
+        script_only: j.get("script_only").and_then(Value::as_bool).unwrap_or(false),
     }
 }
 
@@ -3338,5 +3742,110 @@ mod tests {
         );
         assert_eq!(h.models.default, Some(("openai".into(), "gpt-5".into())));
         assert_eq!(h.models.providers[0].models, vec!["gpt-5"]);
+    }
+
+    #[test]
+    fn cron_list_parses_automation_fields_and_defaults_trigger_type() {
+        let mut h = Hermes::new(Net::start(|_| {}));
+        h.conn = Conn::Connected;
+        h.cron_refresh();
+        let id = h.last_id();
+        reply(
+            &mut h,
+            id,
+            json!({
+                "jobs": [
+                    {
+                        "id": "legacy-1",
+                        "name": "Morning",
+                        "schedule": "0 8 * * *",
+                        "prompt": "Brief me",
+                        "deliver_push": true,
+                        "enabled": true,
+                    },
+                    {
+                        "id": "wh-1",
+                        "name": "PR hook",
+                        "schedule": "",
+                        "prompt": "Review PR",
+                        "trigger_type": "webhook",
+                        "trigger_summary": "POST /api/hooks/github-pr",
+                        "cooldown_seconds": 120,
+                        "webhook_url": "/api/hooks/github-pr",
+                        "webhook_secret": "s3cr3t",
+                        "script_only": true,
+                        "deliver_push": false,
+                        "enabled": true,
+                    }
+                ]
+            }),
+        );
+        assert_eq!(h.cron.jobs.len(), 2);
+        let legacy = &h.cron.jobs[0];
+        assert_eq!(legacy.trigger_type, "schedule");
+        assert_eq!(legacy.trigger_summary, "");
+        assert_eq!(legacy.cooldown_seconds, 0);
+        assert_eq!(legacy.webhook_url, "");
+        assert_eq!(legacy.webhook_secret, "");
+        assert!(!legacy.script_only);
+
+        let wh = &h.cron.jobs[1];
+        assert_eq!(wh.trigger_type, "webhook");
+        assert_eq!(wh.trigger_summary, "POST /api/hooks/github-pr");
+        assert_eq!(wh.cooldown_seconds, 120);
+        assert_eq!(wh.webhook_url, "/api/hooks/github-pr");
+        assert_eq!(wh.webhook_secret, "s3cr3t");
+        assert!(wh.script_only);
+    }
+
+    #[test]
+    fn cron_add_automation_and_wrapper_send_expected_payload() {
+        let mut h = Hermes::new(Net::start(|_| {}));
+        h.conn = Conn::Connected;
+        h.cron_add("Daily", "0 9 * * *", "Check disks", "");
+        let frame = h.sent.last().unwrap();
+        assert_eq!(frame["method"], "cron.create");
+        assert_eq!(
+            frame["params"],
+            json!({
+                "name": "Daily",
+                "trigger_type": "schedule",
+                "trigger_config": {},
+                "schedule": "0 9 * * *",
+                "prompt": "Check disks",
+                "check_cmd": "",
+                "script_only": false,
+                "cooldown_seconds": 0,
+                "deliver_push": true,
+            })
+        );
+
+        h.cron_add_automation(CreateAutomation {
+            name: " RSS ".into(),
+            trigger_type: "http_watch".into(),
+            trigger_config: json!({"url": "https://example.com/feed.xml", "interval_seconds": 600, "mode": "rss"}),
+            schedule: String::new(),
+            prompt: " Summarize ".into(),
+            check_cmd: String::new(),
+            script_only: false,
+            cooldown_seconds: 90,
+            deliver_push: false,
+        });
+        let frame2 = h.sent.last().unwrap();
+        assert_eq!(frame2["method"], "cron.create");
+        assert_eq!(
+            frame2["params"],
+            json!({
+                "name": "RSS",
+                "trigger_type": "http_watch",
+                "trigger_config": {"url": "https://example.com/feed.xml", "interval_seconds": 600, "mode": "rss"},
+                "schedule": "",
+                "prompt": "Summarize",
+                "check_cmd": "",
+                "script_only": false,
+                "cooldown_seconds": 90,
+                "deliver_push": false,
+            })
+        );
     }
 }

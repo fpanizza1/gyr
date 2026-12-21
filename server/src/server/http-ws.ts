@@ -6,10 +6,12 @@ import { basename, extname, isAbsolute, relative, resolve } from "node:path";
 import type { ModelRef } from "@earendil-works/pi-durable";
 import { WebSocket, WebSocketServer } from "ws";
 import { MAX_UPLOAD_BYTES, type GyrRuntime } from "../harness/runtime.js";
-import type { CronJob, ServerEvent } from "../types.js";
+import type { UpdateCronJobPatch } from "../scheduler/cron.js";
+import type { ServerEvent, TriggerType } from "../types.js";
 
 const SERVER_VERSION = "0.0.1";
 const HEARTBEAT_INTERVAL_MS = 15_000;
+const MAX_WEBHOOK_BYTES = 1024 * 1024;
 
 const MIME_TYPES: Record<string, string> = {
   ".png": "image/png",
@@ -289,6 +291,12 @@ export class GyrServer {
         return;
       }
 
+      // Per-webhook secret authenticated inbound trigger route (before global auth check).
+      if (method === "POST" && path.startsWith("/api/hooks/")) {
+        await this.#handleWebhook(req, res, url, path);
+        return;
+      }
+
       if (!this.#isAuthorized(req, url)) {
         sendJson(res, 401, { error: "Unauthorized" });
         return;
@@ -338,6 +346,46 @@ export class GyrServer {
         sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
       }
     }
+  }
+
+  async #handleWebhook(req: IncomingMessage, res: ServerResponse, url: URL, path: string): Promise<void> {
+    const slug = decodeURIComponent(path.slice("/api/hooks/".length)).trim();
+    if (!slug) {
+      sendJson(res, 400, { error: "Webhook slug is required" });
+      return;
+    }
+
+    const buf = await readBody(req, MAX_WEBHOOK_BYTES);
+    const rawBody = buf.toString("utf8");
+    const contentType = String(req.headers["content-type"] ?? "").toLowerCase();
+
+    let payload: unknown = {};
+    if (rawBody.trim()) {
+      if (contentType.includes("application/json") || rawBody.trimStart().startsWith("{") || rawBody.trimStart().startsWith("[")) {
+        try {
+          payload = JSON.parse(rawBody);
+        } catch {
+          sendJson(res, 400, { error: "Invalid JSON payload" });
+          return;
+        }
+      } else {
+        payload = rawBody;
+      }
+    }
+
+    const headerSecret =
+      typeof req.headers["x-gyr-hook-secret"] === "string" ? req.headers["x-gyr-hook-secret"].trim() : "";
+    const authHeader = typeof req.headers.authorization === "string" ? req.headers.authorization.trim() : "";
+    const bearerSecret = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
+    const querySecret = url.searchParams.get("secret")?.trim() ?? "";
+    const secret = headerSecret || bearerSecret || querySecret;
+
+    const result = this.#runtime.cron.handleWebhook(slug, {
+      secret,
+      payload,
+      headers: req.headers,
+    });
+    sendJson(res, result.status, result);
   }
 
   async #handleUpload(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -543,6 +591,17 @@ export class GyrServer {
         await rt.stopTurn(sessionId, asOptionalString(params.subagent_id));
         return { ok: true };
       }
+      case "btw.ask": {
+        const sessionId = requireString(params.session_id, "session_id");
+        const text = requireString(params.text, "text");
+        return await rt.askBtw(sessionId, text);
+      }
+      case "btw.stop": {
+        const sessionId = requireString(params.session_id, "session_id");
+        const sideId = requireString(params.side_id, "side_id");
+        await rt.stopBtw(sessionId, sideId);
+        return { ok: true };
+      }
       case "prompt.respond": {
         const promptId = requireString(params.prompt_id, "prompt_id");
         const decision = params.decision;
@@ -582,45 +641,64 @@ export class GyrServer {
         return await rt.removeProvider(provider);
       }
 
-      // Scheduled Jobs
+      // Scheduled Jobs / Automations (cron.* and automation.* aliases)
       case "cron.list":
+      case "automation.list":
         return { jobs: rt.cron.list() };
-      case "cron.create": {
+      case "cron.create":
+      case "automation.create": {
+        const triggerType = (asOptionalString(params.trigger_type) ?? "schedule") as TriggerType;
         const scriptOnly = Boolean(params.script_only);
+        const schedule = triggerType === "schedule"
+          ? requireString(params.schedule, "schedule")
+          : (asOptionalString(params.schedule) ?? "");
+        const prompt = scriptOnly ? (asOptionalString(params.prompt) ?? "") : requireString(params.prompt, "prompt");
         const job = rt.cron.create({
           name: requireString(params.name, "name"),
-          schedule: requireString(params.schedule, "schedule"),
-          prompt: scriptOnly ? (asOptionalString(params.prompt) ?? "") : requireString(params.prompt, "prompt"),
+          schedule,
+          prompt,
           check_cmd: asOptionalString(params.check_cmd),
           script_only: scriptOnly,
+          enabled: typeof params.enabled === "boolean" ? params.enabled : undefined,
           deliver_push: typeof params.deliver_push === "boolean" ? params.deliver_push : undefined,
           model: isModelRef(params.model) ? params.model : undefined,
+          trigger_type: triggerType,
+          trigger_config: isPlainObject(params.trigger_config) ? params.trigger_config : undefined,
+          cooldown_seconds: typeof params.cooldown_seconds === "number" ? params.cooldown_seconds : undefined,
         });
         return { job };
       }
-      case "cron.update": {
+      case "cron.update":
+      case "automation.update": {
         const id = requireString(params.id, "id");
-        const patch: Partial<Pick<CronJob, "enabled" | "name" | "schedule" | "prompt" | "check_cmd" | "script_only" | "deliver_push">> = {};
+        const patch: UpdateCronJobPatch = {};
         if (typeof params.enabled === "boolean") patch.enabled = params.enabled;
         if (typeof params.name === "string") patch.name = params.name;
         if (typeof params.schedule === "string") patch.schedule = params.schedule;
         if (typeof params.prompt === "string") patch.prompt = params.prompt;
-        if (typeof params.check_cmd === "string") patch.check_cmd = params.check_cmd;
+        if (typeof params.check_cmd === "string" || params.check_cmd === null) patch.check_cmd = params.check_cmd;
         if (typeof params.script_only === "boolean") patch.script_only = params.script_only;
         if (typeof params.deliver_push === "boolean") patch.deliver_push = params.deliver_push;
+        if (typeof params.trigger_type === "string") patch.trigger_type = params.trigger_type as TriggerType;
+        if (isPlainObject(params.trigger_config) || params.trigger_config === null) {
+          patch.trigger_config = params.trigger_config;
+        }
+        if (typeof params.cooldown_seconds === "number") patch.cooldown_seconds = params.cooldown_seconds;
         const job = rt.cron.update(id, patch);
-        if (!job) throw new RpcError(-32004, `Cron job not found: ${id}`);
+        if (!job) throw new RpcError(-32004, `Automation not found: ${id}`);
         return { job };
       }
-      case "cron.run": {
+      case "cron.run":
+      case "automation.run": {
         const id = requireString(params.id, "id");
         const res = await rt.cron.runNow(id);
         return { session_id: res.sessionId ?? "", skipped: Boolean(res.skipped), reply: res.reply ?? "" };
       }
-      case "cron.delete": {
+      case "cron.delete":
+      case "automation.delete": {
         const id = requireString(params.id, "id");
         const ok = rt.cron.delete(id);
-        if (!ok) throw new RpcError(-32004, `Cron job not found: ${id}`);
+        if (!ok) throw new RpcError(-32004, `Automation not found: ${id}`);
         return { ok: true };
       }
 
@@ -687,4 +765,8 @@ function isModelRef(value: unknown): value is ModelRef {
       typeof (value as ModelRef).provider === "string" &&
       typeof (value as ModelRef).modelId === "string",
   );
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }

@@ -27,6 +27,7 @@ export interface TranscriptItem {
   text?: string;
   thinking?: string;
   files?: string[];
+  steered?: boolean;
   tool_call_id?: string;
   tool_name?: string;
   tool_context?: string;
@@ -53,11 +54,30 @@ export interface SubagentState {
   finished_at?: number;
 }
 
+export type BtwThread = {
+  id: string;
+  question: string;
+  answer: string;
+  status: "running" | "completed" | "aborted" | "failed";
+  error?: string;
+  started_at: number;
+  finished_at?: number;
+};
+
 export interface ContextUsage {
   used: number;
   window: number;
   percent: number;
 }
+
+export type TriggerType =
+  | "schedule"
+  | "webhook"
+  | "http_watch"
+  | "file_watch"
+  | "command_watch"
+  | "event"
+  | "email";
 
 export interface CronJob {
   id: string;
@@ -75,6 +95,12 @@ export interface CronJob {
   last_session_id?: string;
   next_run_at?: number;
   created_at: number;
+  trigger_type: TriggerType;
+  trigger_config?: Record<string, unknown>;
+  trigger_summary?: string;
+  cooldown_seconds?: number;
+  webhook_url?: string;
+  webhook_secret?: string;
 }
 
 export interface ServerEvent {

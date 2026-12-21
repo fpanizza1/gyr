@@ -32,7 +32,7 @@ static APP: std::sync::OnceLock<rune::AppHandle<State>> = std::sync::OnceLock::n
 /// Sidebar rows are virtualised, so every row (and channel header) shares one height: taller on
 /// a phone, for a finger and the larger type.
 const ROW: f32 = if cfg!(target_os = "android") { 60.0 } else { 46.0 };
-/// The sidebar's single-line rows (New chat, Scheduled tasks, the connection footer).
+/// The sidebar's single-line rows (New chat, Automations, the connection footer).
 const SHORT_ROW: f32 = if cfg!(target_os = "android") { 44.0 } else { 32.0 };
 
 /// A chat's last message time for the sidebar: "Today 14:32", "Yesterday 09:05", "Dec 3 18:20",
@@ -216,15 +216,230 @@ pub(crate) enum Page {
     Market,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum TriggerKind {
+    #[default]
+    Schedule,
+    Webhook,
+    HttpWatch,
+    FileWatch,
+    CommandWatch,
+    Event,
+    Email,
+}
+
+impl TriggerKind {
+    const ALL: &[TriggerKind] = &[
+        TriggerKind::Schedule,
+        TriggerKind::Webhook,
+        TriggerKind::HttpWatch,
+        TriggerKind::FileWatch,
+        TriggerKind::CommandWatch,
+        TriggerKind::Event,
+        TriggerKind::Email,
+    ];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            TriggerKind::Schedule => "schedule",
+            TriggerKind::Webhook => "webhook",
+            TriggerKind::HttpWatch => "http_watch",
+            TriggerKind::FileWatch => "file_watch",
+            TriggerKind::CommandWatch => "command_watch",
+            TriggerKind::Event => "event",
+            TriggerKind::Email => "email",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        trigger_label(self.as_str())
+    }
+}
+
+fn trigger_label(kind: &str) -> &'static str {
+    match kind {
+        "schedule" => "Schedule",
+        "webhook" => "Webhook",
+        "http_watch" => "URL watch",
+        "file_watch" => "File watch",
+        "command_watch" => "Command",
+        "event" => "Event",
+        "email" => "Email",
+        _ => "Schedule",
+    }
+}
+
+const HTTP_MODES: &[&str] = &["auto", "rss", "hash"];
+const CMD_MATCHES: &[&str] = &["non_empty", "non_zero", "changed"];
+const EVENT_KINDS: &[&str] = &["server.started", "job.failed", "job.succeeded", "session.completed"];
+
 struct CronForm {
     open: bool,
+    trigger: TriggerKind,
     name: TextEdit,
-    schedule: TextEdit,
     prompt: TextEdit,
-    deliver: TextEdit,
+    cooldown: TextEdit,
+    notify_phone: bool,
+    // Schedule
+    schedule: TextEdit,
+    check_cmd: TextEdit,
+    // Webhook
+    webhook_slug: TextEdit,
+    webhook_filter: TextEdit,
+    // URL watch
+    http_url: TextEdit,
+    http_interval: TextEdit,
+    http_mode: usize,
+    // File watch
+    file_path: TextEdit,
+    file_extensions: TextEdit,
+    // Command watch
+    cmd_command: TextEdit,
+    cmd_interval: TextEdit,
+    cmd_match: usize,
+    // Event
+    event_kind: usize,
+    // Email
+    email_host: TextEdit,
+    email_port: TextEdit,
+    email_username: TextEdit,
+    email_password: TextEdit,
+    email_mailbox: TextEdit,
+    email_from: TextEdit,
+    email_subject: TextEdit,
+    email_interval: TextEdit,
     /// `Cron::added` when the form was last cleared.
     seen: u64,
+}
+
+impl Default for CronForm {
+    fn default() -> Self {
+        CronForm {
+            open: false,
+            trigger: TriggerKind::Schedule,
+            name: TextEdit::new(""),
+            prompt: TextEdit::new(""),
+            cooldown: TextEdit::new(""),
+            notify_phone: true,
+            schedule: TextEdit::new(""),
+            check_cmd: TextEdit::new(""),
+            webhook_slug: TextEdit::new(""),
+            webhook_filter: TextEdit::new(""),
+            http_url: TextEdit::new(""),
+            http_interval: TextEdit::new("900"),
+            http_mode: 0,
+            file_path: TextEdit::new(""),
+            file_extensions: TextEdit::new(""),
+            cmd_command: TextEdit::new(""),
+            cmd_interval: TextEdit::new("300"),
+            cmd_match: 0,
+            event_kind: 0,
+            email_host: TextEdit::new(""),
+            email_port: TextEdit::new("993"),
+            email_username: TextEdit::new(""),
+            email_password: TextEdit::new(""),
+            email_mailbox: TextEdit::new("INBOX"),
+            email_from: TextEdit::new(""),
+            email_subject: TextEdit::new(""),
+            email_interval: TextEdit::new("300"),
+            seen: 0,
+        }
+    }
+}
+
+impl CronForm {
+    fn parse_u64(s: &str, fallback: u64) -> u64 {
+        s.trim().parse::<u64>().ok().filter(|&v| v > 0).unwrap_or(fallback)
+    }
+
+    fn is_ready(&self) -> bool {
+        if self.prompt.text.trim().is_empty() {
+            return false;
+        }
+        match self.trigger {
+            TriggerKind::Schedule => !self.schedule.text.trim().is_empty(),
+            TriggerKind::Webhook => true,
+            TriggerKind::HttpWatch => !self.http_url.text.trim().is_empty(),
+            TriggerKind::FileWatch => !self.file_path.text.trim().is_empty(),
+            TriggerKind::CommandWatch => !self.cmd_command.text.trim().is_empty(),
+            TriggerKind::Event => true,
+            TriggerKind::Email => {
+                !self.email_host.text.trim().is_empty()
+                    && !self.email_username.text.trim().is_empty()
+                    && !self.email_password.text.is_empty()
+            }
+        }
+    }
+
+    fn to_request(&self) -> hermes::CreateAutomation {
+        use serde_json::json;
+        let trigger_config = match self.trigger {
+            TriggerKind::Schedule => json!({}),
+            TriggerKind::Webhook => json!({
+                "slug": self.webhook_slug.text.trim(),
+                "filter": self.webhook_filter.text.trim(),
+            }),
+            TriggerKind::HttpWatch => json!({
+                "url": self.http_url.text.trim(),
+                "interval_seconds": Self::parse_u64(&self.http_interval.text, 900),
+                "mode": HTTP_MODES.get(self.http_mode).copied().unwrap_or("auto"),
+            }),
+            TriggerKind::FileWatch => {
+                let extensions: Vec<String> = self
+                    .file_extensions
+                    .text
+                    .split(',')
+                    .map(|ext| ext.trim())
+                    .filter(|ext| !ext.is_empty())
+                    .map(|ext| if ext.starts_with('.') { ext.to_owned() } else { format!(".{ext}") })
+                    .collect();
+                json!({
+                    "path": self.file_path.text.trim(),
+                    "extensions": extensions,
+                    "recursive": false,
+                })
+            }
+            TriggerKind::CommandWatch => json!({
+                "command": self.cmd_command.text.trim(),
+                "interval_seconds": Self::parse_u64(&self.cmd_interval.text, 300),
+                "match": CMD_MATCHES.get(self.cmd_match).copied().unwrap_or("non_empty"),
+            }),
+            TriggerKind::Event => json!({
+                "event": EVENT_KINDS.get(self.event_kind).copied().unwrap_or("server.started"),
+            }),
+            TriggerKind::Email => {
+                let mailbox = self.email_mailbox.text.trim();
+                json!({
+                    "host": self.email_host.text.trim(),
+                    "port": Self::parse_u64(&self.email_port.text, 993),
+                    "tls": true,
+                    "username": self.email_username.text.trim(),
+                    "password": self.email_password.text.clone(),
+                    "mailbox": if mailbox.is_empty() { "INBOX" } else { mailbox },
+                    "from_filter": self.email_from.text.trim(),
+                    "subject_filter": self.email_subject.text.trim(),
+                    "interval_seconds": Self::parse_u64(&self.email_interval.text, 300),
+                })
+            }
+        };
+        let cooldown_seconds = self.cooldown.text.trim().parse::<u64>().unwrap_or(0);
+        let (schedule, check_cmd) = if self.trigger == TriggerKind::Schedule {
+            (self.schedule.text.clone(), self.check_cmd.text.clone())
+        } else {
+            (String::new(), String::new())
+        };
+        hermes::CreateAutomation {
+            name: self.name.text.clone(),
+            trigger_type: self.trigger.as_str().into(),
+            trigger_config,
+            schedule,
+            prompt: self.prompt.text.clone(),
+            check_cmd,
+            script_only: false,
+            cooldown_seconds,
+            deliver_push: self.notify_phone,
+        }
+    }
 }
 
 struct Form {
@@ -346,7 +561,24 @@ impl State {
         self.composer = TextEdit::new("");
         self.composer.focused = true;
         let files = std::mem::take(&mut self.attachments);
-        self.h.send_with(text, files);
+        if self.h.current().is_some_and(|c| c.running) {
+            self.h.steer_with(text, files);
+        } else {
+            self.h.send_with(text, files);
+        }
+        self.composer_changed();
+    }
+
+    fn send_queue(&mut self, tx: &mut Tx) {
+        self.land = None;
+        if let Some(key) = self.landed.take().filter(|k| self.h.selected.as_ref() == Some(k)) {
+            tx.scroll_to_bottom(format!("transcript/{key}"));
+        }
+        let text = std::mem::take(&mut self.composer.text);
+        self.composer = TextEdit::new("");
+        self.composer.focused = true;
+        let files = std::mem::take(&mut self.attachments);
+        self.h.queue_with(text, files);
         self.composer_changed();
     }
 
@@ -1125,7 +1357,7 @@ fn sidebar(s: &State, k: &Kit, dark: bool) -> El {
         .on_select(|s: &mut State, _| s.open(None))
         .build(k)
         .key("new-chat");
-    let scheduled = SidebarRow::new("Scheduled tasks")
+    let scheduled = SidebarRow::new("Automations")
         .icon(&CLOCK)
         .height(SHORT_ROW)
         .selected(s.page == Page::Cron)
@@ -1584,8 +1816,11 @@ fn item_view(
     let c = &k.c;
     match item {
         // (The bubble alone: `message` lays it out at the right, with its actions.)
-        Item::User { text: t, files, .. } => memo(format!("u/{chat_key}/{i}"), (t.len(), files.len(), dark, select), || {
+        Item::User { text: t, files, steer, .. } => memo(format!("u/{chat_key}/{i}"), (t.len(), files.len(), *steer, dark, select), || {
             let mut bubble = col().max_w(560.0).shrink().gap(8.0).px(14.0).py(10.0).radius(14.0).fill(c.layer_02);
+            if *steer {
+                bubble = bubble.child(text("Steered into the run").font(k.ty.small).color(c.info.fg));
+            }
             if !files.is_empty() {
                 let mut r = row().gap(6.0).flex_wrap();
                 for f in files {
@@ -2556,15 +2791,100 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
 
     let running = chat.is_some_and(|c| c.running);
     let connected = s.h.conn == Conn::Connected;
-    let empty = s.composer.text.trim().is_empty() && s.attachments.is_empty();
-    // One round button, as in OpenCode: an arrow that sends, a square that stops a running turn.
-    let action = if running {
-        IconButton::new(&STOP).variant(IconButtonVariant::Contrast).label("Stop").help("Stop the reply").on_press(|s: &mut State| s.h.stop()).build(k)
-    } else if empty || !connected {
-        IconButton::new(&ARROW_UP).variant(IconButtonVariant::Neutral).label("Send").build(k)
+    let has_files = !s.attachments.is_empty();
+    let empty = s.composer.text.trim().is_empty() && !has_files;
+    let command = !has_files && hermes::is_command(s.composer.text.trim());
+    // While a turn runs, Send becomes Steer / Queue (plus a separate Stop), so the user can
+    // reach the working agent without accidentally interrupting it.
+    let mut actions: Vec<El> = Vec::new();
+    if !connected {
+        actions.push(
+            IconButton::new(&ARROW_UP)
+                .variant(IconButtonVariant::Neutral)
+                .label("Send")
+                .build(k)
+                .key("composer-action"),
+        );
+    } else if running {
+        if empty {
+            actions.push(
+                IconButton::new(&STOP)
+                    .variant(IconButtonVariant::Contrast)
+                    .label("Stop")
+                    .help("Stop the reply")
+                    .on_press(|s: &mut State| s.h.stop())
+                    .build(k)
+                    .key("composer-action"),
+            );
+        } else {
+            if command {
+                actions.push(
+                    IconButton::new(&ARROW_UP)
+                        .variant(IconButtonVariant::Contrast)
+                        .label("Send")
+                        .help("Run command (Enter)")
+                        .on_press(|s: &mut State, tx: &mut Tx| s.send(tx))
+                        .build(k)
+                        .key("composer-action"),
+                );
+            } else if has_files {
+                actions.push(
+                    Button::new("Queue")
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State, tx: &mut Tx| s.send_queue(tx))
+                        .build(k)
+                        .key("composer-action"),
+                );
+            } else {
+                actions.push(
+                    Button::new("Queue")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .help("Send after this reply finishes")
+                        .on_press(|s: &mut State, tx: &mut Tx| s.send_queue(tx))
+                        .build(k)
+                        .key("composer-queue"),
+                );
+                actions.push(
+                    Button::new("Steer")
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Small)
+                        .help("Guide the running turn now (Enter)")
+                        .on_press(|s: &mut State, tx: &mut Tx| s.send(tx))
+                        .build(k)
+                        .key("composer-action"),
+                );
+            }
+            actions.push(
+                IconButton::new(&STOP)
+                    .variant(IconButtonVariant::Ghost)
+                    .label("Stop")
+                    .help("Stop the reply")
+                    .on_press(|s: &mut State| s.h.stop())
+                    .build(k)
+                    .key("composer-stop"),
+            );
+        }
+    } else if empty {
+        actions.push(
+            IconButton::new(&ARROW_UP)
+                .variant(IconButtonVariant::Neutral)
+                .label("Send")
+                .build(k)
+                .key("composer-action"),
+        );
     } else {
-        IconButton::new(&ARROW_UP).variant(IconButtonVariant::Contrast).label("Send").help("Send (Enter)").on_press(|s: &mut State, tx: &mut Tx| s.send(tx)).build(k)
-    };
+        actions.push(
+            IconButton::new(&ARROW_UP)
+                .variant(IconButtonVariant::Contrast)
+                .label("Send")
+                .help("Send (Enter)")
+                .on_press(|s: &mut State, tx: &mut Tx| s.send(tx))
+                .build(k)
+                .key("composer-action"),
+        );
+    }
     let editor = TextArea::new(&s.composer)
         .placeholder(if connected { "Message Gyr" } else { "Waiting for the connection…" })
         .plain()
@@ -2616,7 +2936,7 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
     if let Some(m) = chat.and_then(|c| context_meter(c, k)) {
         bar = bar.child(m);
     }
-    let bar = bar.child(action.key("composer-action"));
+    let bar = bar.children(actions);
     let composer = col()
         .w_full()
         .gap(6.0)
@@ -2647,7 +2967,15 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
         .child(transcript)
         .child(
             row().w_full().justify_center().px(side).pb(16.0).pt(4.0).child(
-                col().w_full().max_w(780.0).gap(6.0).children(chat.and_then(|c| progress(s, &key, c, k))).children(slash_list(s, k)).child(composer),
+                col()
+                    .w_full()
+                    .max_w(780.0)
+                    .gap(6.0)
+                    .children(chat.and_then(|c| progress(s, &key, c, k)))
+                    .children(chat.and_then(|c| btw_panel(s, &key, c, k)))
+                    .children(chat.and_then(|c| queued_panel(s, &key, c, k)))
+                    .children(slash_list(s, k))
+                    .child(composer),
             ),
         )
         // Files dropped on the chat (desktop) go with the next message.
@@ -2725,6 +3053,139 @@ fn context_meter(chat: &Chat, k: &Kit) -> Option<El> {
             .help(format!("Context: {} of {} tokens used", tokens(used), tokens(max)))
             .key("context"),
     )
+}
+
+/// `/btw` side questions for this chat: a separate panel so they never mix with the main
+/// transcript and can be stopped on their own.
+fn btw_panel(_s: &State, chat_key: &str, chat: &Chat, k: &Kit) -> Option<El> {
+    if chat.btw.is_empty() {
+        return None;
+    }
+    let c = &k.c;
+    let running = chat.btw.iter().filter(|t| t.running()).count();
+    let title = if running > 0 {
+        format!("Side questions · {running} running")
+    } else {
+        "Side questions".to_owned()
+    };
+    let mut panel = col()
+        .w_full()
+        .gap(6.0)
+        .px(12.0)
+        .py(8.0)
+        .radius(12.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .key("btw-panel")
+        .child(text(title).font(k.ty.ui_medium).color(c.text_base).key("btw-head"));
+    for t in chat.btw.iter().rev().take(5) {
+        let mark = if t.running() {
+            rune_kit::Spinner::new().build(k)
+        } else if t.status == "completed" {
+            rune::icon(&rune_kit::glyphs::CHECK_SMALL, 14.0).color(c.text_faint)
+        } else if t.status == "failed" {
+            rune::icon(&rune_kit::glyphs::CIRCLE_X, 14.0).color(c.danger.fg)
+        } else {
+            rune::icon(&rune_kit::glyphs::DASH, 14.0).color(c.text_faint)
+        };
+        let mut head = row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(text(format!("btw · {}", t.question)).font(k.ty.small_medium).color(c.text_base).wrap().shrink().grow(1.0));
+        if t.running() {
+            let ck = chat_key.to_owned();
+            let tid = t.id.clone();
+            head = head.child(
+                Button::new("Stop")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State| s.h.stop_btw(&ck, &tid))
+                    .build(k)
+                    .key(format!("btw-stop/{}", t.id)),
+            );
+        }
+        let answer = if t.running() && t.answer.is_empty() {
+            "Thinking…".to_owned()
+        } else if t.status == "failed" {
+            if t.error.is_empty() { "Side question failed".to_owned() } else { t.error.clone() }
+        } else if t.status == "aborted" {
+            if t.answer.is_empty() { "Stopped".to_owned() } else { format!("{}\n\nStopped", t.answer) }
+        } else {
+            t.answer.clone()
+        };
+        let color = if t.status == "failed" { c.danger.fg } else { c.text_muted };
+        let row = row()
+            .w_full()
+            .gap(8.0)
+            .items_start()
+            .child(row().size(16.0, 16.0).center().child(mark))
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .gap(3.0)
+                    .child(head)
+                    .child(text(answer).font(k.ty.small).color(color).wrap().wrap_anywhere().selectable(true)),
+            )
+            .key(format!("btw/{}", t.id));
+        panel = panel.child(row);
+    }
+    Some(panel)
+}
+
+/// Follow-ups queued while the current turn is running, shown distinctly above the composer.
+fn queued_panel(_s: &State, chat_key: &str, chat: &Chat, k: &Kit) -> Option<El> {
+    if chat.follow_ups.is_empty() {
+        return None;
+    }
+    let c = &k.c;
+    let hint = if chat.running { "Sends after this reply" } else { "Sending next…" };
+    let mut panel = col()
+        .w_full()
+        .gap(6.0)
+        .px(12.0)
+        .py(8.0)
+        .radius(12.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .key("queued-panel")
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(text("Queued").font(k.ty.ui_medium).color(c.text_base))
+                .child(text(hint.to_owned()).font(k.ty.small).color(c.text_faint)),
+        );
+    for q in &chat.follow_ups {
+        let label = if q.text.is_empty() { "(attachment)".to_owned() } else { q.text.clone() };
+        let mut line = row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(text(label).font(k.ty.small).color(c.text_muted).truncate().shrink().grow(1.0));
+        if !q.files.is_empty() {
+            line = line.child(
+                text(format!("{} attachment{}", q.files.len(), if q.files.len() == 1 { "" } else { "s" }))
+                    .font(k.ty.small)
+                    .color(c.text_faint),
+            );
+        }
+        let ck = chat_key.to_owned();
+        let id = q.id;
+        line = line.child(
+            IconButton::new(&rune_kit::glyphs::CLOSE)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .label("Remove queued message")
+                .on_press(move |s: &mut State| s.h.cancel_follow_up(&ck, id))
+                .build(k)
+                .key(format!("queued-cancel/{}", q.id)),
+        );
+        panel = panel.child(line.key(format!("queued/{}", q.id)));
+    }
+    Some(panel)
 }
 
 /// What the agent is working through, over the composer: its task list and its delegated
@@ -3019,25 +3480,54 @@ fn short_time(iso: &str) -> String {
     t.get(..16).map(str::to_owned).unwrap_or(t)
 }
 
+fn full_webhook_url(cfg: &Config, job: &hermes::CronJob) -> String {
+    let base = cfg.target().map(|t| t.base).unwrap_or_default();
+    let path = if job.webhook_url.starts_with('/') {
+        job.webhook_url.clone()
+    } else {
+        format!("/{}", job.webhook_url)
+    };
+    let url = format!("{base}{path}");
+    if job.webhook_secret.is_empty() {
+        url
+    } else {
+        format!("{url}?secret={}", job.webhook_secret)
+    }
+}
+
 fn cron_page(s: &State, k: &Kit) -> El {
     let c = &k.c;
     let cron = &s.h.cron;
     let mut body = col().w_full().max_w(780.0).gap(12.0).px(24.0).py(20.0);
 
     let mut head = row().w_full().center_y().gap(8.0).child(
-        text("Prompts Gyr runs on a schedule, delivering the reply where you choose.").font(k.ty.small).color(c.text_muted).grow(1.0).shrink().wrap(),
+        text("Automations Gyr runs on a schedule, webhook, file change, URL/RSS update, command, email, or event.")
+            .font(k.ty.small)
+            .color(c.text_muted)
+            .grow(1.0)
+            .shrink()
+            .wrap()
+            .key("cron-head-desc"),
     );
-    head = head.child(Button::new("Refresh").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(|s: &mut State| s.h.cron_refresh()).build(k));
+    head = head.child(
+        Button::new("Refresh")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut State| s.h.cron_refresh())
+            .build(k)
+            .key("cron-head-refresh"),
+    );
     if !s.cron_form.open {
         head = head.child(
-            Button::new("New task")
+            Button::new("New automation")
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Small)
                 .on_press(|s: &mut State| {
                     s.cron_form.open = true;
                     s.cron_form.name.focused = true;
                 })
-                .build(k),
+                .build(k)
+                .key("cron-head-new"),
         );
     }
     body = body.child(head.key("cron-head"));
@@ -3050,7 +3540,7 @@ fn cron_page(s: &State, k: &Kit) -> El {
     if !cron.loaded {
         body = body.child(row().w_full().center().py(40.0).child(rune_kit::Spinner::new().build(k)).key("cron-loading"));
     } else if cron.jobs.is_empty() && cron.error.is_none() {
-        body = body.child(col().w_full().items_center().pt(80.0).child(text("No scheduled tasks").font(k.ty.body).color(c.text_muted)).key("cron-empty"));
+        body = body.child(col().w_full().items_center().pt(80.0).child(text("No automations yet").font(k.ty.body).color(c.text_muted)).key("cron-empty"));
     }
     // Each task's runs (Hermes titles them "<task name> · <when>"), newest first.
     // Runs that never got a message (a task whose script found nothing to do) are left out.
@@ -3123,27 +3613,51 @@ fn cron_card(s: &State, job: &hermes::CronJob, runs: &[&hermes::SessionRow], k: 
     } else {
         ("Active", c.success.fg)
     };
+    let trig = trigger_label(&job.trigger_type);
+    let trig_pill = el()
+        .px(6.0)
+        .py(2.0)
+        .radius(4.0)
+        .fill(c.info.bg)
+        .border(1.0, c.info.border)
+        .child(text(trig).font(k.ty.small_medium).color(c.info.fg))
+        .key(format!("trigger-badge/{}", job.id));
     let title = if job.name.trim().is_empty() { job.id.clone() } else { job.name.clone() };
     let mut card = card(k).gap(6.0).child(
         row()
             .w_full()
             .gap(8.0)
             .center_y()
+            .flex_wrap()
             .child(text(title).font(k.ty.ui_medium).color(c.text_base).truncate().shrink())
-            .child(text(badge).font(k.ty.small_medium).color(badge_fg)),
+            .child(text(badge).font(k.ty.small_medium).color(badge_fg))
+            .child(trig_pill),
     );
-    let mut when = vec![job.schedule.clone()];
+    let mut when = Vec::new();
+    let summary = if !job.trigger_summary.trim().is_empty() {
+        job.trigger_summary.clone()
+    } else {
+        job.schedule.clone()
+    };
+    if !summary.is_empty() {
+        when.push(summary);
+    }
     if job.enabled && !job.next_run.is_empty() {
         when.push(format!("next {}", short_time(&job.next_run)));
     }
     if !job.last_run.is_empty() {
         when.push(format!("last {}", short_time(&job.last_run)));
     }
+    if job.cooldown_seconds > 0 {
+        when.push(format!("cooldown {}s", job.cooldown_seconds));
+    }
     if !job.deliver.is_empty() {
         let to: Vec<&str> = job.deliver.split(',').map(|d| if d.trim().eq_ignore_ascii_case(hermes::DELIVER_HERE) { "Gyr" } else { d.trim() }).collect();
         when.push(format!("to {}", to.join(", ")));
     }
-    card = card.child(text(when.join("  ·  ")).font(k.ty.small).color(c.text_muted).wrap());
+    if !when.is_empty() {
+        card = card.child(text(when.join("  ·  ")).font(k.ty.small).color(c.text_muted).wrap());
+    }
     if !job.prompt.is_empty() {
         card = card.child(text(job.prompt.clone()).font(k.ty.ui).color(c.text_base).wrap().max_lines(3));
     }
@@ -3154,14 +3668,29 @@ fn cron_card(s: &State, job: &hermes::CronJob, runs: &[&hermes::SessionRow], k: 
     let enabled = job.enabled;
     let delivers_here = job.deliver.split(',').any(|d| d.trim().eq_ignore_ascii_case(hermes::DELIVER_HERE));
     let confirming = s.confirm_delete.as_deref() == Some(job.id.as_str());
-    let mut actions = row().gap(6.0).pt(4.0).center_y().child(
+    let mut actions = row().gap(6.0).pt(4.0).center_y().flex_wrap().child(
         Button::new("Run now")
             .variant(ButtonVariant::Neutral)
             .control_size(ControlSize::Small)
-            .help("Run it once now, delivering as scheduled")
+            .help("Run it once now, delivering as configured")
             .on_press(move |s: &mut State| s.h.cron_run(&id1))
             .build(k),
     );
+    if job.trigger_type == "webhook" && !job.webhook_url.is_empty() {
+        let hook_url = full_webhook_url(&s.cfg, job);
+        actions = actions.child(
+            Button::new("Copy hook URL")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .help("Copy the webhook endpoint URL with secret")
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    tx.copy(hook_url.clone());
+                    s.show_toast("Copied webhook URL", false);
+                })
+                .build(k)
+                .key(format!("copy-hook/{}", job.id)),
+        );
+    }
     actions = actions
         .child(
             Button::new(if enabled { "Pause" } else { "Resume" })
@@ -3728,21 +4257,259 @@ fn cron_form(s: &State, k: &Kit) -> El {
     let c = &k.c;
     let f = &s.cron_form;
     let label = |t: &str| text(t.to_owned()).font(k.ty.small_medium).color(c.text_muted);
-    let ready = !f.schedule.text.trim().is_empty() && !f.prompt.text.trim().is_empty() && s.h.conn == Conn::Connected && !s.h.cron.adding;
+    let ready = f.is_ready() && s.h.conn == Conn::Connected && !s.h.cron.adding;
+
+    let mut triggers = row().w_full().gap(6.0).flex_wrap().key("cron-triggers");
+    for &kind in TriggerKind::ALL {
+        let active = f.trigger == kind;
+        triggers = triggers.child(
+            Button::new(kind.label())
+                .variant(if active { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State| s.cron_form.trigger = kind)
+                .build(k)
+                .key(format!("trigger-{}", kind.as_str())),
+        );
+    }
+
     let mut form = card(k)
         .gap(6.0)
-        .child(text("New scheduled task").font(k.ty.ui_medium).color(c.text_base))
-        .child(label("Name"))
-        .child(TextInput::new(&f.name).placeholder("Morning briefing").width(None).on_edit(|s: &mut State| &mut s.cron_form.name).build(k).key("cron-name"))
-        .child(label("Schedule").pt(4.0))
-        .child(
-            TextInput::new(&f.schedule)
-                .placeholder("every 2h  ·  0 9 * * *  ·  30m")
-                .width(None)
-                .on_edit(|s: &mut State| &mut s.cron_form.schedule)
+        .child(text("New automation").font(k.ty.ui_medium).color(c.text_base))
+        .child(label("Trigger"))
+        .child(triggers)
+        .child(label("Name").pt(4.0))
+        .child(TextInput::new(&f.name).placeholder("Morning briefing").width(None).on_edit(|s: &mut State| &mut s.cron_form.name).build(k).key("cron-name"));
+
+    let trigger_fields = match f.trigger {
+        TriggerKind::Schedule => col().w_full().gap(6.0)
+                .child(label("Schedule").pt(4.0))
+                .child(
+                    TextInput::new(&f.schedule)
+                        .placeholder("0 9 * * *  ·  2027-01-25T09:00:00-03:00")
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.cron_form.schedule)
+                        .build(k)
+                        .key("cron-schedule"),
+                )
+                .child(label("Pre-check command (optional)").pt(4.0))
+                .child(
+                    TextInput::new(&f.check_cmd)
+                        .placeholder("Only wake Gyr when this command prints output")
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.cron_form.check_cmd)
+                        .build(k)
+                        .key("cron-check-cmd"),
+                ),
+        TriggerKind::Webhook => col().w_full().gap(6.0)
+                .child(label("Hook path name (optional)").pt(4.0))
+                .child(
+                    TextInput::new(&f.webhook_slug)
+                        .placeholder("github-pr")
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.cron_form.webhook_slug)
+                        .build(k)
+                        .key("webhook-slug"),
+                )
+                .child(label("Payload filter (optional)").pt(4.0))
+                .child(
+                    TextInput::new(&f.webhook_filter)
+                        .placeholder("action=opened")
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.cron_form.webhook_filter)
+                        .build(k)
+                        .key("webhook-filter"),
+                ),
+        TriggerKind::HttpWatch => {
+            let mode = SegmentedControl::new(&["Auto", "RSS / Atom", "Page hash"], Some(f.http_mode))
+                .label("Mode")
+                .on_pick(|s: &mut State, i, _| s.cron_form.http_mode = i.min(2))
                 .build(k)
-                .key("cron-schedule"),
-        )
+                .key("http-mode");
+            col().w_full().gap(6.0)
+                .child(label("URL").pt(4.0))
+                .child(
+                    TextInput::new(&f.http_url)
+                        .placeholder("https://example.com/feed.xml")
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.cron_form.http_url)
+                        .build(k)
+                        .key("http-url"),
+                )
+                .child(label("Check every (seconds)").pt(4.0))
+                .child(
+                    TextInput::new(&f.http_interval)
+                        .placeholder("900")
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.cron_form.http_interval)
+                        .build(k)
+                        .key("http-interval"),
+                )
+                .child(label("Mode").pt(4.0))
+                .child(mode)
+        }
+        TriggerKind::FileWatch => col().w_full().gap(6.0)
+                .child(label("Folder or file path").pt(4.0))
+                .child(
+                    TextInput::new(&f.file_path)
+                        .placeholder("/home/admin/Downloads")
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.cron_form.file_path)
+                        .build(k)
+                        .key("file-path"),
+                )
+                .child(label("File extensions (optional)").pt(4.0))
+                .child(
+                    TextInput::new(&f.file_extensions)
+                        .placeholder(".pdf, .csv")
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.cron_form.file_extensions)
+                        .build(k)
+                        .key("file-extensions"),
+                ),
+        TriggerKind::CommandWatch => {
+            let match_mode = SegmentedControl::new(&["Has output", "Non-zero exit", "Changed"], Some(f.cmd_match))
+                .label("Wake when")
+                .on_pick(|s: &mut State, i, _| s.cron_form.cmd_match = i.min(2))
+                .build(k)
+                .key("cmd-match");
+            col().w_full().gap(6.0)
+                .child(label("Command").pt(4.0))
+                .child(
+                    TextInput::new(&f.cmd_command)
+                        .placeholder("df -h /")
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.cron_form.cmd_command)
+                        .build(k)
+                        .key("cmd-command"),
+                )
+                .child(label("Check every (seconds)").pt(4.0))
+                .child(
+                    TextInput::new(&f.cmd_interval)
+                        .placeholder("300")
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.cron_form.cmd_interval)
+                        .build(k)
+                        .key("cmd-interval"),
+                )
+                .child(label("Wake when").pt(4.0))
+                .child(match_mode)
+        }
+        TriggerKind::Event => {
+            let event_pick = SegmentedControl::new(&["Server started", "Job failed", "Job succeeded", "Chat finished"], Some(f.event_kind))
+                .label("Event")
+                .on_pick(|s: &mut State, i, _| s.cron_form.event_kind = i.min(3))
+                .build(k)
+                .key("event-kind");
+            col().w_full().gap(6.0).child(label("Event").pt(4.0)).child(event_pick)
+        }
+        TriggerKind::Email => col().w_full().gap(6.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .gap(4.0)
+                                .child(label("IMAP host"))
+                                .child(
+                                    TextInput::new(&f.email_host)
+                                        .placeholder("imap.gmail.com")
+                                        .width(None)
+                                        .on_edit(|s: &mut State| &mut s.cron_form.email_host)
+                                        .build(k)
+                                        .key("email-host"),
+                                ),
+                        )
+                        .child(
+                            col()
+                                .w(96.0)
+                                .gap(4.0)
+                                .child(label("Port"))
+                                .child(
+                                    TextInput::new(&f.email_port)
+                                        .placeholder("993")
+                                        .width(None)
+                                        .on_edit(|s: &mut State| &mut s.cron_form.email_port)
+                                        .build(k)
+                                        .key("email-port"),
+                                ),
+                        ),
+                )
+                .child(label("Email / username").pt(4.0))
+                .child(
+                    TextInput::new(&f.email_username)
+                        .placeholder("you@example.com")
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.cron_form.email_username)
+                        .build(k)
+                        .key("email-username"),
+                )
+                .child(label("App password").pt(4.0))
+                .child(
+                    TextInput::new(&f.email_password)
+                        .placeholder("App password")
+                        .secure()
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.cron_form.email_password)
+                        .build(k)
+                        .key("email-password"),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .gap(4.0)
+                                .child(label("Mailbox"))
+                                .child(
+                                    TextInput::new(&f.email_mailbox)
+                                        .placeholder("INBOX")
+                                        .width(None)
+                                        .on_edit(|s: &mut State| &mut s.cron_form.email_mailbox)
+                                        .build(k)
+                                        .key("email-mailbox"),
+                                ),
+                        )
+                        .child(
+                            col()
+                                .w(160.0)
+                                .gap(4.0)
+                                .child(label("Check every (seconds)"))
+                                .child(
+                                    TextInput::new(&f.email_interval)
+                                        .placeholder("300")
+                                        .width(None)
+                                        .on_edit(|s: &mut State| &mut s.cron_form.email_interval)
+                                        .build(k)
+                                        .key("email-interval"),
+                                ),
+                        ),
+                )
+                .child(label("From filter (optional)").pt(4.0))
+                .child(
+                    TextInput::new(&f.email_from)
+                        .placeholder("alerts@example.com")
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.cron_form.email_from)
+                        .build(k)
+                        .key("email-from"),
+                )
+                .child(label("Subject filter (optional)").pt(4.0))
+                .child(
+                    TextInput::new(&f.email_subject)
+                        .placeholder("Invoice")
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.cron_form.email_subject)
+                        .build(k)
+                        .key("email-subject"),
+                ),
+    };
+
+    form = form
+        .child(trigger_fields.key(format!("cron-fields-{}", f.trigger.as_str())))
         .child(label("Prompt").pt(4.0))
         .child(
             TextArea::new(&f.prompt)
@@ -3754,25 +4521,40 @@ fn cron_form(s: &State, k: &Kit) -> El {
                 .build(k)
                 .key("cron-prompt"),
         )
-        .child(label("Deliver to").pt(4.0))
+        .child(label("Cooldown (seconds, optional)").pt(4.0))
         .child(
-            TextInput::new(&f.deliver)
-                .placeholder("gyr (a notification here)")
+            TextInput::new(&f.cooldown)
+                .placeholder("60 — prevents repeated runs")
                 .width(None)
-                .on_edit(|s: &mut State| &mut s.cron_form.deliver)
+                .on_edit(|s: &mut State| &mut s.cron_form.cooldown)
                 .build(k)
-                .key("cron-deliver"),
+                .key("cron-cooldown"),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .pt(6.0)
+                .gap(8.0)
+                .child(label("Notify on phone").grow(1.0))
+                .child(
+                    Switch::new(f.notify_phone)
+                        .label("Notify on phone")
+                        .hide_label()
+                        .on_toggle(|s: &mut State| s.cron_form.notify_phone = !s.cron_form.notify_phone)
+                        .build(k)
+                        .key("cron-deliver-push"),
+                ),
         );
+
     if let Some(e) = &s.h.cron.add_error {
-        form = form.child(text(e.clone()).font(k.ty.small).color(c.danger.fg).wrap().selectable(true));
+        form = form.child(text(e.clone()).font(k.ty.small).color(c.danger.fg).wrap().selectable(true).key("cron-form-error"));
     }
     let create = Button::new(if s.h.cron.adding { "Creating…" } else { "Create" }).variant(ButtonVariant::Contrast).control_size(ControlSize::Small);
     let create = if ready {
         create.on_press(|s: &mut State| {
-            let f = &s.cron_form;
-            let (n, sc, p, d) = (f.name.text.clone(), f.schedule.text.clone(), f.prompt.text.clone(), f.deliver.text.clone());
-            let deliver = if d.trim().is_empty() { hermes::DELIVER_HERE.to_owned() } else { d };
-            s.h.cron_add(&n, &sc, &p, &deliver);
+            let req = s.cron_form.to_request();
+            s.h.cron_add_automation(req);
         })
     } else {
         create
@@ -3781,8 +4563,9 @@ fn cron_form(s: &State, k: &Kit) -> El {
         row()
             .gap(8.0)
             .pt(6.0)
-            .child(create.build(k))
-            .child(Button::new("Cancel").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(|s: &mut State| s.cron_form = CronForm { seen: s.cron_form.seen, ..Default::default() }).build(k)),
+            .child(create.build(k).key("cron-create"))
+            .child(Button::new("Cancel").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(|s: &mut State| s.cron_form = CronForm { seen: s.cron_form.seen, ..Default::default() }).build(k).key("cron-cancel"))
+            .key("cron-actions"),
     )
 }
 
@@ -4795,7 +5578,7 @@ fn appearance_section(s: &State, k: &Kit) -> El {
 fn notifications_section(s: &State, k: &Kit) -> El {
     let c = &k.c;
     let (status, color) = match &s.h.push_state {
-        hermes::PushState::On => ("On: Gyr notifies this phone when a reply finishes, it needs you, or a scheduled task runs.".to_owned(), c.text_muted),
+        hermes::PushState::On => ("On: Gyr notifies this phone when a reply finishes, it needs you, or an automation runs.".to_owned(), c.text_muted),
         hermes::PushState::Unknown => ("Checking…".to_owned(), c.text_faint),
         hermes::PushState::NoPlugin => ("Push notifications are built into Gyr natively — no plugin installation needed. Try checking again once connected.".to_owned(), c.text_muted),
         hermes::PushState::Failed(e) => (format!("Couldn't turn them on: {e}"), c.danger.fg),
@@ -4898,7 +5681,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     let title = match s.h.selected.as_deref() {
         _ if s.page == Page::Settings => "Settings".to_owned(),
-        _ if s.page == Page::Cron => "Scheduled tasks".to_owned(),
+        _ if s.page == Page::Cron => "Automations".to_owned(),
         _ if s.page == Page::Skills => "Skills".to_owned(),
         _ if s.page == Page::Market => "Skill Repo".to_owned(),
         None => "New chat".to_owned(),
