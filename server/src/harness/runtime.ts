@@ -1696,7 +1696,7 @@ export class GyrRuntime {
       sessionId,
       title: `Cron: ${job.name}`,
       preview: job.prompt.slice(0, 120),
-      archived: false,
+      archived: true,
       updatedAt: Date.now(),
     });
 
@@ -1728,16 +1728,20 @@ export class GyrRuntime {
       throw new Error(`Cron job turn failed: ${settled.reason}`);
     }
 
+    const silent = isSilenceReply(reply);
     this.memory.upsertSessionMeta({
       sessionId,
       preview: reply.trim().slice(0, 120) || job.name,
+      archived: silent,
       updatedAt: Date.now(),
     });
-    this.#emit({
-      type: "sessions.changed",
-      session_id: sessionId,
-      payload: { session_id: sessionId, reason: "cron" },
-    });
+    if (!silent) {
+      this.#emit({
+        type: "sessions.changed",
+        session_id: sessionId,
+        payload: { session_id: sessionId, reason: "cron" },
+      });
+    }
 
     return { sessionId, reply };
   }
