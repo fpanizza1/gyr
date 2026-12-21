@@ -1594,6 +1594,67 @@ mod tests {
     }
 
     #[test]
+    fn server_update_check_and_apply_wire_to_rpc_and_reconnect_clears_it() {
+        let mut rt = desktop(connected);
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| s.h.check_hermes_update());
+        let sent = calls(&rt, from);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1, "server.update.check");
+        answer(
+            &mut rt,
+            sent[0].0,
+            json!({
+                "current": "abc1234",
+                "release": {
+                    "key": "main@def5678",
+                    "current": "abc1234",
+                    "target": "def5678",
+                    "behind": 2,
+                    "channel": "git",
+                    "branch": "main",
+                    "can_apply": true,
+                    "command": "gyr-update",
+                    "message": "2 commits behind origin/main: new feature"
+                }
+            }),
+        );
+        let release = rt.state.h.hermes_update.release().cloned().expect("server update available");
+        assert_eq!(release.target.as_deref(), Some("def5678"));
+        assert_eq!(release.behind, Some(2));
+        assert!(release.can_apply);
+        settle(&mut rt);
+        assert!(rt.find("hermes-update").is_some());
+        assert!(text_shown(&rt, "Gyr def5678"));
+        assert!(text_shown(&rt, "2 commits behind origin/main: new feature"));
+
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| s.h.start_hermes_update());
+        let apply = calls(&rt, from);
+        assert_eq!(apply.len(), 1);
+        assert_eq!(apply[0].1, "server.update.apply");
+        assert!(matches!(rt.state.h.hermes_update, crate::hermes::HermesUpdate::Updating { .. }));
+        answer(&mut rt, apply[0].0, json!({"ok": true, "message": "Server update started"}));
+        assert!(matches!(
+            &rt.state.h.hermes_update,
+            crate::hermes::HermesUpdate::Updating { detail, .. } if detail.contains("restarting")
+        ));
+
+        // After the server restarts and the app reconnects, it clears the busy card and checks again.
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| {
+            s.on_inbound(Inbound::Connected);
+        });
+        let after = calls(&rt, from);
+        let check = after
+            .iter()
+            .find(|(_, method, _)| method == "server.update.check")
+            .expect("reconnect checks for server updates");
+        answer(&mut rt, check.0, json!({"current": "def5678", "release": null}));
+        assert!(matches!(rt.state.h.hermes_update, crate::hermes::HermesUpdate::None));
+    }
+
+    #[test]
     fn archiving_and_renaming_use_session_update_and_surface_errors() {
         let mut rt = desktop(connected);
         let from = rt.state.h.sent.len();

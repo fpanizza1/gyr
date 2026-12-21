@@ -931,7 +931,14 @@ impl State {
     }
 
     pub(crate) fn on_inbound(&mut self, ev: net::Inbound) -> bool {
+        let connected = matches!(ev, net::Inbound::Connected);
         let changed = self.h.on_inbound(ev);
+        if connected {
+            if self.h.hermes_update.busy() {
+                self.h.hermes_update = HermesUpdate::None;
+            }
+            self.h.check_hermes_update();
+        }
         if self.h.models.provider_seq != self.provider_form_seq {
             self.provider_form_seq = self.h.models.provider_seq;
             self.editing_provider = None;
@@ -1617,15 +1624,21 @@ fn hermes_update_card(s: &State, k: &Kit) -> Option<El> {
     let (title, detail, error) = match &s.h.hermes_update {
         HermesUpdate::Updating { detail, .. } => ("Updating Gyr…".to_owned(), detail.clone(), false),
         HermesUpdate::Failed(_, e) => ("Gyr update failed".to_owned(), e.clone(), true),
-        HermesUpdate::Available(r) => ("Gyr update".to_owned(), r.detail(), false),
+        HermesUpdate::Available(r) => {
+            let detail = match r.message.as_deref().filter(|m| !m.trim().is_empty()) {
+                Some(m) => format!("{}\n{}", r.detail(), m),
+                None => r.detail(),
+            };
+            ("Gyr update".to_owned(), detail, false)
+        }
         HermesUpdate::None => return None,
     };
     let mut head = row()
         .w_full()
         .gap(6.0)
         .center_y()
-        .child(el().size(8.0, 8.0).radius(4.0).fill(if error { c.danger.icon } else { c.info.icon }))
-        .child(text(title).font(k.ty.small_medium).color(c.text_base).shrink().grow(1.0));
+        .child(el().size(8.0, 8.0).radius(4.0).fill(if error { c.danger.icon } else { c.info.icon }).key("hermes-update-dot"))
+        .child(text(title).font(k.ty.small_medium).color(c.text_base).shrink().grow(1.0).key("hermes-update-title"));
     if !s.h.hermes_update.busy() {
         let key = r.key.clone();
         head = head.child(
@@ -1639,7 +1652,8 @@ fn hermes_update_card(s: &State, k: &Kit) -> Option<El> {
                         s.h.hermes_update = HermesUpdate::Available(s.h.hermes_update.release().cloned().unwrap());
                     }
                 })
-                .build(k),
+                .build(k)
+                .key("hermes-update-dismiss"),
         );
     }
     let mut card = col()
@@ -1650,8 +1664,8 @@ fn hermes_update_card(s: &State, k: &Kit) -> Option<El> {
         .py(8.0)
         .radius(8.0)
         .fill(if error { c.danger.bg } else { c.layer_02 })
-        .child(head)
-        .child(text(detail).font(k.ty.small).color(if error { c.danger.fg } else { c.text_muted }).wrap().w_full());
+        .child(head.key("hermes-update-head"))
+        .child(text(detail).font(k.ty.small).color(if error { c.danger.fg } else { c.text_muted }).wrap().w_full().key("hermes-update-detail"));
     if !s.h.hermes_update.busy() {
         let page = r.page();
         let mut actions = row().gap(6.0);
@@ -1686,7 +1700,7 @@ fn hermes_update_card(s: &State, k: &Kit) -> Option<El> {
                 })
                 .build(k),
         );
-        card = card.child(actions);
+        card = card.child(actions.key("hermes-update-actions"));
     }
     Some(card)
 }
@@ -6016,17 +6030,13 @@ pub fn run() {
         move || {
             update::cleanup();
             std::thread::sleep(std::time::Duration::from_secs(3));
-            let mut first = true;
             loop {
                 match update::check() {
                     Ok(Some(r)) => handle.update(move |s: &mut State, _| s.found_update(r)),
                     Ok(None) => {}
                     Err(e) => eprintln!("gyr: update check: {e}"),
                 }
-                if !first {
-                    handle.update(|s: &mut State, _| s.h.check_hermes_update());
-                }
-                first = false;
+                handle.update(|s: &mut State, _| s.h.check_hermes_update());
                 std::thread::sleep(update::EVERY);
             }
         }

@@ -8,6 +8,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import { MAX_UPLOAD_BYTES, type GyrRuntime } from "../harness/runtime.js";
 import type { UpdateCronJobPatch } from "../scheduler/cron.js";
 import type { ServerEvent, TriggerType } from "../types.js";
+import { applyServerUpdate, checkServerUpdate } from "../update.js";
 
 const SERVER_VERSION = "0.0.1";
 const HEARTBEAT_INTERVAL_MS = 15_000;
@@ -611,6 +612,12 @@ export class GyrServer {
         await rt.respondPrompt(promptId, decision as string | Record<string, string>);
         return { ok: true };
       }
+
+      // Server self-update
+      case "server.update.check":
+        return await checkServerUpdate();
+      case "server.update.apply":
+        return await applyServerUpdate();
 
       // Models & Providers
       case "model.list":

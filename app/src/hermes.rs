@@ -595,6 +595,8 @@ enum Pending {
     Stop { chat: String },
     BtwAsk,
     BtwStop,
+    ServerUpdateCheck,
+    ServerUpdateApply { release: HermesRelease },
     Title { id: String },
     Archive { id: String, archived: bool },
     Search(String),
@@ -1728,13 +1730,34 @@ impl Hermes {
         self.push.is_some()
     }
 
-    /// Gyr does not currently expose self-update endpoints.
+    /// Asks the connected Gyr server whether its git checkout is behind upstream.
     pub fn check_hermes_update(&mut self) {
-        self.hermes_update = HermesUpdate::None;
+        if self.conn != Conn::Connected
+            || self.hermes_update.busy()
+            || self.pending.values().any(|p| matches!(p, Pending::ServerUpdateCheck))
+        {
+            return;
+        }
+        self.call("server.update.check", json!({}), Pending::ServerUpdateCheck);
     }
 
-    /// Gyr does not currently expose self-update endpoints.
-    pub fn start_hermes_update(&mut self) {}
+    /// Starts the server-side incremental update; the server rebuilds and restarts itself.
+    pub fn start_hermes_update(&mut self) {
+        if self.conn != Conn::Connected || self.hermes_update.busy() {
+            return;
+        }
+        let Some(release) = self.hermes_update.release().cloned().filter(|r| r.can_apply) else { return };
+        let id = self.call(
+            "server.update.apply",
+            json!({}),
+            Pending::ServerUpdateApply { release: release.clone() },
+        );
+        self.hermes_update = HermesUpdate::Updating {
+            release,
+            action_id: Some(id.to_string()),
+            detail: "Starting server update…".into(),
+        };
+    }
 
     // ------------------------------------------------------------ scheduled jobs (cron)
 
@@ -2676,6 +2699,25 @@ impl Hermes {
                 self.flash = Some(("Chat forked".into(), title, false));
                 self.refresh_list();
             }
+            Pending::ServerUpdateCheck => {
+                let release = r.get("release").and_then(parse_hermes_release);
+                if let Some(rel) = release {
+                    self.hermes_update = HermesUpdate::Available(rel);
+                } else if !self.hermes_update.busy() {
+                    self.hermes_update = HermesUpdate::None;
+                }
+            }
+            Pending::ServerUpdateApply { release } => {
+                if r.get("ok").and_then(Value::as_bool) == Some(true) {
+                    self.hermes_update = HermesUpdate::Updating {
+                        release,
+                        action_id: None,
+                        detail: "Server is updating and restarting…".into(),
+                    };
+                } else {
+                    self.hermes_update = HermesUpdate::Failed(release, "The server did not start the update".into());
+                }
+            }
             Pending::PushRegister => self.push_state = PushState::On,
             Pending::Stop { chat } => {
                 if let Some(c) = self.chats.get_mut(&chat) {
@@ -2819,6 +2861,10 @@ impl Hermes {
             Pending::SkillUninstall { ident, name } => {
                 self.market.jobs.retain(|j| j.ident != ident);
                 self.toast(format!("Couldn't uninstall {name}: {msg}"), true);
+            }
+            Pending::ServerUpdateCheck => {}
+            Pending::ServerUpdateApply { release } => {
+                self.hermes_update = HermesUpdate::Failed(release, msg);
             }
             Pending::Upload(chat) => self.uploaded(&chat, None, Some(msg)),
             Pending::SubagentAct { what } => self.toast(format!("Couldn't {what} that worker: {msg}"), true),
@@ -3309,6 +3355,24 @@ fn hydrate_transcript(chat: &mut Chat, items: &[Value]) {
             _ => {}
         }
     }
+}
+
+fn parse_hermes_release(v: &Value) -> Option<HermesRelease> {
+    if v.is_null() || !v.is_object() {
+        return None;
+    }
+    let key = non_empty(str_of(v, "key"))?;
+    Some(HermesRelease {
+        key,
+        current: str_of(v, "current"),
+        target: non_empty(str_of(v, "target")),
+        behind: v.get("behind").and_then(Value::as_i64),
+        channel: non_empty(str_of(v, "channel")),
+        branch: non_empty(str_of(v, "branch")),
+        can_apply: v.get("can_apply").and_then(Value::as_bool).unwrap_or(false),
+        command: str_of(v, "command"),
+        message: non_empty(str_of(v, "message")),
+    })
 }
 
 fn parse_approval(prompt_id: &str, data: &Value) -> Approval {

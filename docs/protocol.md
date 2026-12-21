@@ -58,6 +58,10 @@ Server → Client live events (notifications, no `id`):
 - `btw.stop` `{ session_id: string, side_id: string }` → `{ ok: true }` — stops only that side question.
 - `prompt.respond` `{ prompt_id: string, decision: string | Record<string, string> }` → `{ ok: true }`
 
+#### Server self-update
+- `server.update.check` `{}` → `{ current: string, release: ServerUpdateRelease | null }`
+- `server.update.apply` `{}` → `{ ok: true, message: string }` — starts an incremental git update/rebuild/restart in a separate user systemd unit; the server will briefly restart and clients reconnect.
+
 #### Models
 - `model.list` `{}` → `{ providers: ProviderInfo[], default: ModelRef, cheap: ModelRef }`
 
