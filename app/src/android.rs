@@ -238,3 +238,30 @@ pub extern "system" fn Java_app_gyr_GyrFiles_nativeSaveResult(
         let _ = tx.send(if ok != 0 { Ok(detail) } else { Err(detail) });
     }
 }
+
+// -- Switching the launcher icon (`GyrIcon.kt`) ----
+
+static ICON: Mutex<Option<String>> = Mutex::new(None);
+static ICON_READY: Condvar = Condvar::new();
+
+/// Requests `GyrIcon` to switch the launcher icon to `color` (`"mint"`, `"amber"`, `"ice"`,
+/// `"crimson"`, or `"titanium"`).
+pub fn set_icon(color: &str) {
+    *ICON.lock().unwrap_or_else(|e| e.into_inner()) = Some(color.to_owned());
+    ICON_READY.notify_all();
+}
+
+/// `GyrIcon.nativeNextIcon()`: blocks the icon worker thread until a new icon color is requested.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_gyr_GyrIcon_nativeNextIcon(env: *mut JNIEnv, _class: jclass) -> jstring {
+    let mut slot = ICON.lock().unwrap_or_else(|e| e.into_inner());
+    let color = loop {
+        if let Some(c) = slot.take() {
+            break c;
+        }
+        slot = ICON_READY.wait(slot).unwrap_or_else(|e| e.into_inner());
+    };
+    drop(slot);
+    // SAFETY: called by ART with a valid JNIEnv.
+    unsafe { java_string(env, &color) }
+}

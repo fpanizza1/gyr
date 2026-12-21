@@ -26,6 +26,8 @@ class GyrActivity : RuneActivity() {
         GyrUpdate.start(this)
         // Saves downloaded files into MediaStore.Downloads.
         GyrFiles.start(this)
+        // Switches the launcher icon when changed in Settings.
+        GyrIcon.start(this)
         openFrom(intent)
     }
 

@@ -5571,9 +5571,9 @@ fn appearance_section(s: &State, k: &Kit) -> El {
         rune::ColorScheme::Light => 1,
         rune::ColorScheme::Dark => 2,
     };
-    col()
+    let mut section = col()
         .w_full()
-        .gap(6.0)
+        .gap(10.0)
         .child(
             SegmentedControl::new(&["System", "Light", "Dark"], Some(picked))
                 .label("Appearance")
@@ -5585,7 +5585,28 @@ fn appearance_section(s: &State, k: &Kit) -> El {
                 })
                 .build(k)
                 .key("theme"),
-        )
+        );
+
+    #[cfg(target_os = "android")]
+    {
+        const ICONS: &[&str] = &["mint", "amber", "ice", "crimson", "titanium"];
+        let icon_picked = ICONS.iter().position(|c| *c == s.cfg.app_icon).unwrap_or(0);
+        section = section.child(
+            SegmentedControl::new(&["Mint", "Amber", "Ice", "Crimson", "Titanium"], Some(icon_picked))
+                .label("App icon")
+                .width(None)
+                .on_pick(|s: &mut State, i, _tx| {
+                    let color = ICONS[i.min(ICONS.len() - 1)];
+                    s.cfg.app_icon = color.to_owned();
+                    config::save(&s.cfg);
+                    android::set_icon(color);
+                })
+                .build(k)
+                .key("app-icon"),
+        );
+    }
+
+    section
 }
 
 /// Push notifications on the connected Gyr server (built in natively, no plugin needed).

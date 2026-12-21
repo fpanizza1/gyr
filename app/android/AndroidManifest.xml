@@ -15,7 +15,7 @@
     <!-- usesCleartextTraffic: backends are usually plain http:// / ws:// on a LAN or tailnet. -->
     <application
         android:label="Gyr"
-        android:icon="@mipmap/ic_launcher"
+        android:icon="@mipmap/ic_launcher_mint"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:usesCleartextTraffic="true"
         android:hasCode="true">
@@ -28,11 +28,62 @@
             <meta-data
                 android:name="dev.rune.lib_name"
                 android:value="gyr" />
+        </activity>
+        <activity-alias
+            android:name="app.gyr.IconMint"
+            android:targetActivity="app.gyr.GyrActivity"
+            android:icon="@mipmap/ic_launcher_mint"
+            android:enabled="true"
+            android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-        </activity>
+        </activity-alias>
+        <activity-alias
+            android:name="app.gyr.IconAmber"
+            android:targetActivity="app.gyr.GyrActivity"
+            android:icon="@mipmap/ic_launcher_amber"
+            android:enabled="false"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name="app.gyr.IconIce"
+            android:targetActivity="app.gyr.GyrActivity"
+            android:icon="@mipmap/ic_launcher_ice"
+            android:enabled="false"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name="app.gyr.IconCrimson"
+            android:targetActivity="app.gyr.GyrActivity"
+            android:icon="@mipmap/ic_launcher_crimson"
+            android:enabled="false"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name="app.gyr.IconTitanium"
+            android:targetActivity="app.gyr.GyrActivity"
+            android:icon="@mipmap/ic_launcher_titanium"
+            android:enabled="false"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
         <!-- Pushes from Gyr: replies, approvals, questions and scheduled
              tasks, even when the app isn't running. Nothing of Gyr's runs in the background. -->
         <service
