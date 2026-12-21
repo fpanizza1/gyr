@@ -1814,6 +1814,34 @@ fn assistant_markdown(
     md.build(k)
 }
 
+/// Separates trailing or standalone `@file:/path/to/name` lines from user message text so they
+/// render as attachment chips instead of raw file paths.
+fn split_user_file_refs(raw: &str) -> (String, Vec<String>) {
+    let mut text_lines = Vec::new();
+    let mut files = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(path) = trimmed.strip_prefix("@file:") {
+            let path = path.trim();
+            if !path.is_empty() {
+                let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                let display = match base.split_once('-') {
+                    Some((prefix, rest))
+                        if prefix.len() == 16 && prefix.bytes().all(|b| b.is_ascii_hexdigit()) && !rest.is_empty() =>
+                    {
+                        rest
+                    }
+                    _ => base,
+                };
+                files.push(display.to_owned());
+                continue;
+            }
+        }
+        text_lines.push(line);
+    }
+    (text_lines.join("\n").trim().to_owned(), files)
+}
+
 /// `select`: whether its text can be selected. Not on a phone, where a long press on selectable
 /// text starts Android's own text selection instead of opening the message's menu (whose Copy
 /// stands in for it).
@@ -1831,20 +1859,21 @@ fn item_view(
     match item {
         // (The bubble alone: `message` lays it out at the right, with its actions.)
         Item::User { text: t, files, steer, .. } => memo(format!("u/{chat_key}/{i}"), (t.len(), files.len(), *steer, dark, select), || {
+            let (body, inline_files) = split_user_file_refs(t);
             let mut bubble = col().max_w(560.0).shrink().gap(8.0).px(14.0).py(10.0).radius(14.0).fill(c.layer_02);
             if *steer {
                 bubble = bubble.child(text("Steered into the run").font(k.ty.small).color(c.info.fg));
             }
-            if !files.is_empty() {
+            if !files.is_empty() || !inline_files.is_empty() {
                 let mut r = row().gap(6.0).flex_wrap();
-                for f in files {
+                for f in files.iter().chain(inline_files.iter()) {
                     let image = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"].iter().any(|e| f.to_lowercase().ends_with(e));
                     r = r.child(file_chip(f, image, None, k));
                 }
                 bubble = bubble.child(r);
             }
-            if !t.is_empty() {
-                bubble = bubble.child(text(t.clone()).font(k.ty.body).color(c.text_base).wrap().wrap_anywhere().selectable(select));
+            if !body.is_empty() {
+                bubble = bubble.child(text(body).font(k.ty.body).color(c.text_base).wrap().wrap_anywhere().selectable(select));
             }
             bubble
         }),
