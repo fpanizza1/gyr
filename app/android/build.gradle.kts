@@ -13,6 +13,15 @@ val runeKotlin: String = providers.gradleProperty("gyr.runeKotlin").get()
 val jniDir: String = providers.gradleProperty("gyr.jniLibs").get()
 val iconRes = layout.buildDirectory.dir("icon-res")
 
+// Keep the Android manifest version in lockstep with the app version in Cargo.toml.
+val appVersion = file("../Cargo.toml").readLines()
+    .first { it.startsWith("version = \"") }
+    .substringAfter("version = \"")
+    .substringBefore("\"")
+val appVersionCode = appVersion.split(".").let { (major, minor, patch) ->
+    major.toInt() * 10_000 + minor.toInt() * 100 + patch.toInt()
+}
+
 // The release key, kept outside the repo: a properties file (storeFile, storePassword, keyAlias,
 // keyPassword) at GYR_KEYSTORE_PROPERTIES, else ~/.gyr/keystore.properties. Without one,
 // release builds are signed with the shared debug key, which anyone can sign an "update" with: fine
@@ -32,8 +41,8 @@ android {
         applicationId = "app.gyr"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.0.1"
+        versionCode = appVersionCode
+        versionName = appVersion
     }
     sourceSets["main"].apply {
         manifest.srcFile("AndroidManifest.xml")
