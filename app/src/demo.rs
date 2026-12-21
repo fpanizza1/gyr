@@ -1779,6 +1779,67 @@ mod tests {
         let ([x, y, w, h], _) = rt.presented("models-show-all").expect("Show all button");
         tap(&mut rt, (x + w * 0.5, y + h * 0.5));
         assert!(!rt.state.cfg.has_hidden_models());
+
+        // Providers tab: add OpenAI with an API key and remove DeepSeek with 2-click confirmation.
+        rt.update(|s, _| {
+            s.h.models.catalog = vec![
+                crate::hermes::ProviderCatalogEntry {
+                    id: "deepseek".into(),
+                    name: "DeepSeek".into(),
+                    configured: true,
+                    source: "Saved key".into(),
+                    model_count: 2,
+                    kind: "api_key".into(),
+                    base_url: String::new(),
+                    external_available: false,
+                },
+                crate::hermes::ProviderCatalogEntry {
+                    id: "openai".into(),
+                    name: "OpenAI".into(),
+                    configured: false,
+                    source: String::new(),
+                    model_count: 42,
+                    kind: "api_key".into(),
+                    base_url: String::new(),
+                    external_available: false,
+                },
+            ];
+            s.open_providers_dialog();
+        });
+        settle(&mut rt);
+        assert!(rt.presented("provider-add-openai").is_some());
+        assert!(rt.presented("provider-remove-deepseek").is_some());
+
+        let ([x, y, w, h], _) = rt.presented("provider-add-openai").unwrap();
+        tap(&mut rt, (x + w * 0.5, y + h * 0.5));
+        assert_eq!(rt.state.editing_provider.as_deref(), Some("openai"));
+        rt.update(|s, _| s.provider_key = rune::TextEdit::new("sk-test-123"));
+        settle(&mut rt);
+        let sent_before = rt.state.h.sent.len();
+        let ([x, y, w, h], _) = rt.presented("provider-form-save").expect("Save provider button");
+        tap(&mut rt, (x + w * 0.5, y + h * 0.5));
+        assert!(
+            rt.state.h.sent[sent_before..]
+                .iter()
+                .any(|f| f["method"] == "provider.set" && f["params"]["provider"] == "openai" && f["params"]["api_key"] == "sk-test-123"),
+            "Save sends provider.set RPC"
+        );
+
+        // Simulate save completion and test 2-click provider removal.
+        rt.update(|s, _| s.h.models.saving_provider = None);
+        settle(&mut rt);
+        let ([x, y, w, h], _) = rt.presented("provider-remove-deepseek").unwrap();
+        tap(&mut rt, (x + w * 0.5, y + h * 0.5));
+        assert_eq!(rt.state.confirm_remove_provider.as_deref(), Some("deepseek"));
+        let sent_before = rt.state.h.sent.len();
+        let ([x, y, w, h], _) = rt.presented("provider-remove-deepseek").unwrap();
+        tap(&mut rt, (x + w * 0.5, y + h * 0.5));
+        assert!(
+            rt.state.h.sent[sent_before..]
+                .iter()
+                .any(|f| f["method"] == "provider.remove" && f["params"]["provider"] == "deepseek"),
+            "Second Remove click sends provider.remove RPC"
+        );
     }
 
     #[test]

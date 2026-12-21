@@ -19,31 +19,95 @@ import type { ModelRef } from "@earendil-works/pi-durable";
 import type { GyrConfig } from "./config.js";
 
 /**
- * Preferred provider display order for the app model picker.
- * Covers all user-requested providers: OpenRouter, DeepSeek, Google/Vertex, OpenAI,
- * Anthropic, OpenCode, Kimi, GLM (Z.AI), and Local (Ollama/llama.cpp/vLLM).
+ * Preferred provider display order for the app model picker and provider manager.
  */
 export const PREFERRED_PROVIDER_ORDER = [
   "anthropic",
   "openai",
-  "openai-codex",
   "google",
-  "google-vertex",
   "openrouter",
   "deepseek",
+  "xai",
+  "groq",
+  "mistral",
   "opencode",
   "opencode-go",
   "kimi-coding",
   "moonshotai",
   "zai",
   "zai-coding-cn",
+  "cerebras",
+  "together",
+  "fireworks",
+  "minimax",
+  "nvidia",
+  "huggingface",
   "local",
 ] as const;
+
+/** Known environment variable names per provider (cleared when removing a provider from the UI). */
+const PROVIDER_ENV_VARS: Record<string, string[]> = {
+  anthropic: ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN"],
+  openai: ["OPENAI_API_KEY"],
+  google: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+  openrouter: ["OPENROUTER_API_KEY"],
+  deepseek: ["DEEPSEEK_API_KEY"],
+  opencode: ["OPENCODE_API_KEY"],
+  "opencode-go": ["OPENCODE_API_KEY"],
+  "kimi-coding": ["KIMI_API_KEY"],
+  moonshotai: ["MOONSHOT_API_KEY", "KIMI_API_KEY"],
+  "moonshotai-cn": ["MOONSHOT_API_KEY"],
+  zai: ["ZAI_API_KEY", "GLM_API_KEY"],
+  "zai-coding-cn": ["ZAI_API_KEY", "GLM_API_KEY"],
+  xai: ["XAI_API_KEY"],
+  groq: ["GROQ_API_KEY"],
+  mistral: ["MISTRAL_API_KEY"],
+  cerebras: ["CEREBRAS_API_KEY"],
+  together: ["TOGETHER_API_KEY"],
+  fireworks: ["FIREWORKS_API_KEY"],
+  huggingface: ["HF_TOKEN", "HUGGINGFACE_API_KEY"],
+  nvidia: ["NVIDIA_API_KEY"],
+  minimax: ["MINIMAX_API_KEY"],
+  "minimax-cn": ["MINIMAX_CN_API_KEY"],
+  local: ["LOCAL_LLM_BASE_URL", "LOCAL_LLM_API_KEY", "LOCAL_LLM_MODELS"],
+};
 
 export interface ProviderListing {
   slug: string;
   name: string;
   models: string[];
+}
+
+export interface LocalProviderConfig {
+  baseUrl: string;
+  apiKey: string;
+  models: string[];
+}
+
+export interface ProviderCatalogEntry {
+  id: string;
+  name: string;
+  configured: boolean;
+  source?: string;
+  model_count: number;
+  kind: "api_key" | "local";
+  base_url?: string;
+  external_available?: boolean;
+}
+
+export interface SetProviderInput {
+  provider: string;
+  api_key?: string;
+  base_url?: string;
+  models?: string[];
+  adopt_external?: boolean;
+}
+
+interface StoredCredentialsFile {
+  version: 2;
+  credentials: Record<string, Credential>;
+  disabledExternal: string[];
+  local?: LocalProviderConfig;
 }
 
 function makeLocalModel(id: string, baseUrl: string): Model<"openai-completions"> {
@@ -61,7 +125,7 @@ function makeLocalModel(id: string, baseUrl: string): Model<"openai-completions"
   };
 }
 
-function createLocalProvider(cfg: NonNullable<GyrConfig["localLlm"]>): Provider<"openai-completions"> {
+function createLocalProvider(cfg: LocalProviderConfig): Provider<"openai-completions"> {
   const staticModels = cfg.models.map((id) => makeLocalModel(id, cfg.baseUrl));
   return createProvider({
     id: "local",
@@ -71,8 +135,8 @@ function createLocalProvider(cfg: NonNullable<GyrConfig["localLlm"]>): Provider<
       apiKey: {
         name: "Local LLM",
         resolve: async () => ({
-          auth: { apiKey: cfg.apiKey, baseUrl: cfg.baseUrl },
-          source: "LOCAL_LLM_BASE_URL",
+          auth: { apiKey: cfg.apiKey || "local", baseUrl: cfg.baseUrl },
+          source: "Local server",
         }),
       },
     },
@@ -118,39 +182,86 @@ function readClaudeCodeOAuth(): OAuthCredential | undefined {
   }
 }
 
+function stripEnvVarsFromDotEnv(envPath: string, vars: string[]): void {
+  if (vars.length === 0 || !existsSync(envPath)) return;
+  try {
+    const varSet = new Set(vars);
+    const lines = readFileSync(envPath, "utf8").split(/\r?\n/);
+    const filtered = lines.filter((line) => {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) return true;
+      const eq = trimmed.indexOf("=");
+      if (eq <= 0) return true;
+      const key = trimmed.slice(0, eq).trim();
+      return !varSet.has(key);
+    });
+    if (filtered.length !== lines.length) {
+      const tmp = `${envPath}.tmp`;
+      writeFileSync(tmp, `${filtered.join("\n")}\n`, { encoding: "utf8", mode: 0o600 });
+      renameSync(tmp, envPath);
+    }
+  } catch {
+    // Best-effort cleanup of .env
+  }
+}
+
 /**
- * File-backed CredentialStore for `<dataDir>/credentials.json` that also adopts
- * external Claude Code OAuth credentials (`~/.claude/.credentials.json`) when present,
- * persisting refreshed tokens back to `<dataDir>/credentials.json`.
+ * File-backed CredentialStore for `<dataDir>/credentials.json` that also:
+ * - Adopts external Claude Code OAuth credentials (`~/.claude/.credentials.json`) unless disabled
+ * - Stores local OpenAI-compatible server configs added from the UI
+ * - Persists refreshed OAuth tokens back to `<dataDir>/credentials.json`
  */
-class GyrCredentialStore implements CredentialStore {
+export class GyrCredentialStore implements CredentialStore {
+  readonly #dataDir: string;
   readonly #filePath: string;
   readonly #locks = new Map<string, Promise<unknown>>();
 
   constructor(dataDir: string) {
+    this.#dataDir = dataDir;
     this.#filePath = join(dataDir, "credentials.json");
   }
 
-  #readAll(): Record<string, Credential> {
-    if (!existsSync(this.#filePath)) return {};
+  #readFile(): StoredCredentialsFile {
+    const empty: StoredCredentialsFile = { version: 2, credentials: {}, disabledExternal: [] };
+    if (!existsSync(this.#filePath)) return empty;
     try {
-      const parsed = JSON.parse(readFileSync(this.#filePath, "utf8")) as Record<string, Credential>;
-      return parsed && typeof parsed === "object" ? parsed : {};
+      const raw = JSON.parse(readFileSync(this.#filePath, "utf8")) as Record<string, unknown>;
+      if (!raw || typeof raw !== "object") return empty;
+      if (raw.version === 2 && raw.credentials && typeof raw.credentials === "object") {
+        return {
+          version: 2,
+          credentials: raw.credentials as Record<string, Credential>,
+          disabledExternal: Array.isArray(raw.disabledExternal)
+            ? raw.disabledExternal.filter((x): x is string => typeof x === "string")
+            : [],
+          local:
+            raw.local && typeof raw.local === "object"
+              ? (raw.local as LocalProviderConfig)
+              : undefined,
+        };
+      }
+      // Backward compatibility with flat v1 credentials.json (`{ providerId: Credential }`)
+      return {
+        version: 2,
+        credentials: raw as Record<string, Credential>,
+        disabledExternal: [],
+      };
     } catch {
-      return {};
+      return empty;
     }
   }
 
-  #writeAll(map: Record<string, Credential>): void {
+  #writeFile(state: StoredCredentialsFile): void {
     mkdirSync(dirname(this.#filePath), { recursive: true });
     const tmp = `${this.#filePath}.tmp`;
-    writeFileSync(tmp, JSON.stringify(map, null, 2), { encoding: "utf8", mode: 0o600 });
+    writeFileSync(tmp, JSON.stringify(state, null, 2), { encoding: "utf8", mode: 0o600 });
     renameSync(tmp, this.#filePath);
   }
 
   #readEffective(providerId: string): Credential | undefined {
-    const stored = this.#readAll()[providerId];
-    if (providerId === "anthropic") {
+    const file = this.#readFile();
+    const stored = file.credentials[providerId];
+    if (providerId === "anthropic" && !file.disabledExternal.includes("anthropic")) {
       const external = readClaudeCodeOAuth();
       if (external) {
         if (!stored) return external;
@@ -162,17 +273,77 @@ class GyrCredentialStore implements CredentialStore {
     return stored;
   }
 
+  getLocal(): LocalProviderConfig | undefined {
+    return this.#readFile().local;
+  }
+
+  setLocal(cfg: LocalProviderConfig): void {
+    const file = this.#readFile();
+    file.local = cfg;
+    file.disabledExternal = file.disabledExternal.filter((p) => p !== "local");
+    this.#writeFile(file);
+  }
+
+  hasExternalAvailable(providerId: string): boolean {
+    if (providerId !== "anthropic") return false;
+    return Boolean(readClaudeCodeOAuth());
+  }
+
+  isExternalAdopted(providerId: string): boolean {
+    if (providerId !== "anthropic") return false;
+    const file = this.#readFile();
+    if (file.disabledExternal.includes("anthropic")) return false;
+    const stored = file.credentials.anthropic;
+    if (stored?.type === "api_key") return false;
+    return Boolean(readClaudeCodeOAuth());
+  }
+
+  adoptExternal(providerId: string): void {
+    const file = this.#readFile();
+    file.disabledExternal = file.disabledExternal.filter((p) => p !== providerId);
+    delete file.credentials[providerId];
+    this.#writeFile(file);
+  }
+
+  async setApiKey(providerId: string, apiKey: string): Promise<void> {
+    await this.modify(providerId, async () => ({ type: "api_key", key: apiKey }));
+    const file = this.#readFile();
+    if (file.disabledExternal.includes(providerId)) {
+      file.disabledExternal = file.disabledExternal.filter((p) => p !== providerId);
+      this.#writeFile(file);
+    }
+  }
+
+  async removeProvider(providerId: string): Promise<void> {
+    const file = this.#readFile();
+    delete file.credentials[providerId];
+    if (providerId === "local") {
+      delete file.local;
+    }
+    if (this.hasExternalAvailable(providerId) && !file.disabledExternal.includes(providerId)) {
+      file.disabledExternal.push(providerId);
+    }
+    this.#writeFile(file);
+
+    // Clear environment variables in memory and in <dataDir>/.env so the removal sticks.
+    const envVars = PROVIDER_ENV_VARS[providerId] ?? [];
+    for (const key of envVars) {
+      delete process.env[key];
+    }
+    stripEnvVarsFromDotEnv(join(this.#dataDir, ".env"), envVars);
+  }
+
   async read(providerId: string): Promise<Credential | undefined> {
     return this.#readEffective(providerId);
   }
 
   async list(): Promise<readonly CredentialInfo[]> {
-    const all = this.#readAll();
+    const file = this.#readFile();
     const out = new Map<string, CredentialInfo>();
-    for (const [providerId, cred] of Object.entries(all)) {
+    for (const [providerId, cred] of Object.entries(file.credentials)) {
       out.set(providerId, { providerId, type: cred.type });
     }
-    if (!out.has("anthropic") && readClaudeCodeOAuth()) {
+    if (!out.has("anthropic") && this.isExternalAdopted("anthropic")) {
       out.set("anthropic", { providerId: "anthropic", type: "oauth" });
     }
     return [...out.values()];
@@ -187,9 +358,9 @@ class GyrCredentialStore implements CredentialStore {
       const current = this.#readEffective(providerId);
       const next = await fn(current);
       if (next !== undefined) {
-        const all = this.#readAll();
-        all[providerId] = next;
-        this.#writeAll(all);
+        const file = this.#readFile();
+        file.credentials[providerId] = next;
+        this.#writeFile(file);
         return next;
       }
       return current;
@@ -207,10 +378,10 @@ class GyrCredentialStore implements CredentialStore {
   async delete(providerId: string): Promise<void> {
     const prev = this.#locks.get(providerId) ?? Promise.resolve();
     const run = prev.catch(() => undefined).then(() => {
-      const all = this.#readAll();
-      if (providerId in all) {
-        delete all[providerId];
-        this.#writeAll(all);
+      const file = this.#readFile();
+      if (providerId in file.credentials) {
+        delete file.credentials[providerId];
+        this.#writeFile(file);
       }
     });
     this.#locks.set(providerId, run);
@@ -218,16 +389,20 @@ class GyrCredentialStore implements CredentialStore {
   }
 }
 
-export function buildModels(config: GyrConfig): MutableModels {
+export function buildModelsWithStore(config: GyrConfig): {
+  models: MutableModels;
+  credentialStore: GyrCredentialStore;
+} {
+  const credentialStore = new GyrCredentialStore(config.dataDir);
   const models = builtinModels({
     identity: {
       attribution: { name: "Gyr", url: "https://github.com/fpanizza1/gyr" },
     },
-    credentials: new GyrCredentialStore(config.dataDir),
+    credentials: credentialStore,
   });
 
-  // Extend the built-in Google provider with GOOGLE_API_KEY fallback and extra preview models
-  // (e.g. gemini-helium or comma-separated GYR_EXTRA_GOOGLE_MODELS).
+  // Extend the built-in Google provider with stored-key support, GOOGLE_API_KEY fallback,
+  // and extra preview models (e.g. gemini-helium or comma-separated GYR_EXTRA_GOOGLE_MODELS).
   const existingGoogle = models.getProvider("google");
   if (existingGoogle) {
     const baseModels = [...existingGoogle.getModels()] as Model<"google-generative-ai">[];
@@ -254,7 +429,10 @@ export function buildModels(config: GyrConfig): MutableModels {
         auth: {
           apiKey: {
             name: "Gemini API key",
-            resolve: async ({ ctx }) => {
+            resolve: async ({ ctx, credential }) => {
+              if (credential?.key) {
+                return { auth: { apiKey: credential.key }, env: credential.env, source: "stored credential" };
+              }
               const gemini = await ctx.env("GEMINI_API_KEY");
               if (gemini) return { auth: { apiKey: gemini }, source: "GEMINI_API_KEY" };
               const google = await ctx.env("GOOGLE_API_KEY");
@@ -269,11 +447,148 @@ export function buildModels(config: GyrConfig): MutableModels {
     );
   }
 
-  if (config.localLlm) {
-    models.setProvider(createLocalProvider(config.localLlm));
+  const localCfg = credentialStore.getLocal() ?? config.localLlm;
+  if (localCfg) {
+    models.setProvider(createLocalProvider(localCfg));
   }
 
-  return models;
+  return { models, credentialStore };
+}
+
+export function buildModels(config: GyrConfig): MutableModels {
+  return buildModelsWithStore(config).models;
+}
+
+function friendlySource(source: string | undefined, providerId: string, store?: GyrCredentialStore): string | undefined {
+  if (!source) return undefined;
+  const s = source.toLowerCase();
+  if (providerId === "local") return "Local server";
+  if (s.includes("oauth") || (providerId === "anthropic" && store?.isExternalAdopted("anthropic"))) {
+    return "Claude Pro OAuth";
+  }
+  if (s.includes("stored")) return "Saved key";
+  return "Environment";
+}
+
+function providerOrderIndex(slug: string): number {
+  const idx = (PREFERRED_PROVIDER_ORDER as readonly string[]).indexOf(slug);
+  return idx === -1 ? 999 : idx;
+}
+
+/** List all supported providers (both configured and available to add) for the UI. */
+export async function listProviderCatalog(
+  models: MutableModels,
+  store?: GyrCredentialStore,
+): Promise<ProviderCatalogEntry[]> {
+  const entries: ProviderCatalogEntry[] = [];
+  const all = models.getProviders();
+
+  for (const p of all) {
+    if (p.id === "local") continue;
+    // Skip providers that have no API-key auth or zero models (e.g. OAuth-only or internal test providers).
+    const modelCount = p.getModels().length;
+    if (modelCount === 0 || !p.auth.apiKey) continue;
+
+    const check = await models.checkAuth(p.id).catch(() => undefined);
+    const configured = Boolean(check);
+    entries.push({
+      id: p.id,
+      name: p.name || p.id,
+      configured,
+      source: configured ? friendlySource(check?.source, p.id, store) : undefined,
+      model_count: modelCount,
+      kind: "api_key",
+      external_available: !configured && store?.hasExternalAvailable(p.id) ? true : undefined,
+    });
+  }
+
+  // Always offer the Local (Ollama / vLLM / llama.cpp) OpenAI-compatible provider entry.
+  const localProvider = models.getProvider("local");
+  const localCfg = store?.getLocal();
+  const localConfigured = Boolean(localProvider);
+  entries.push({
+    id: "local",
+    name: "Local (Ollama / vLLM)",
+    configured: localConfigured,
+    source: localConfigured ? "Local server" : undefined,
+    model_count: localProvider ? localProvider.getModels().length : 0,
+    kind: "local",
+    base_url: localCfg?.baseUrl ?? localProvider?.baseUrl,
+  });
+
+  entries.sort(
+    (a, b) =>
+      Number(b.configured) - Number(a.configured) ||
+      providerOrderIndex(a.id) - providerOrderIndex(b.id) ||
+      a.name.localeCompare(b.name),
+  );
+  return entries;
+}
+
+/** Add or update a provider's credentials (or local server config) live without restarting. */
+export async function configureProvider(
+  models: MutableModels,
+  store: GyrCredentialStore,
+  input: SetProviderInput,
+): Promise<void> {
+  const id = input.provider.trim();
+  if (!id) throw new Error("provider is required");
+
+  if (id === "local") {
+    const rawUrl = (input.base_url ?? "").trim().replace(/\/+$/, "");
+    if (!rawUrl || !/^https?:\/\/.+/i.test(rawUrl)) {
+      throw new Error("Local provider requires a valid http:// or https:// base URL");
+    }
+    const modelIds = (input.models ?? []).map((m) => m.trim()).filter(Boolean);
+    const cfg: LocalProviderConfig = {
+      baseUrl: rawUrl,
+      apiKey: (input.api_key ?? "").trim() || "local",
+      models: modelIds,
+    };
+    store.setLocal(cfg);
+    models.setProvider(createLocalProvider(cfg));
+    try {
+      await models.refresh({
+        providers: ["local"],
+        allowNetwork: true,
+        force: true,
+        signal: AbortSignal.timeout(5000),
+      });
+    } catch {
+      // Best-effort discovery; static models remain available.
+    }
+    return;
+  }
+
+  const provider = models.getProvider(id);
+  if (!provider) {
+    throw new Error(`Unknown provider: ${id}`);
+  }
+
+  if (input.adopt_external && store.hasExternalAvailable(id)) {
+    store.adoptExternal(id);
+    return;
+  }
+
+  const apiKey = (input.api_key ?? "").trim();
+  if (!apiKey) {
+    throw new Error(`API key is required for ${provider.name || id}`);
+  }
+  await store.setApiKey(id, apiKey);
+}
+
+/** Remove a configured provider live without restarting. */
+export async function removeConfiguredProvider(
+  models: MutableModels,
+  store: GyrCredentialStore,
+  providerId: string,
+): Promise<void> {
+  const id = providerId.trim();
+  if (!id) throw new Error("provider is required");
+  await store.removeProvider(id);
+  if (id === "local") {
+    models.deleteProvider("local");
+  }
 }
 
 /** Resolve the best available default model when none is explicitly configured. */
@@ -283,7 +598,10 @@ export async function resolveDefaultModel(
 ): Promise<ModelRef | undefined> {
   if (preferred) {
     const found = models.getModel(preferred.provider, preferred.modelId);
-    if (found) return preferred;
+    if (found) {
+      const auth = await models.checkAuth(preferred.provider).catch(() => undefined);
+      if (auth) return preferred;
+    }
   }
   const available = await models.getAvailable();
   if (available.length === 0) return preferred;
@@ -307,7 +625,8 @@ export async function resolveCheapModel(
   fallback?: ModelRef,
 ): Promise<ModelRef | undefined> {
   if (preferred && models.getModel(preferred.provider, preferred.modelId)) {
-    return preferred;
+    const auth = await models.checkAuth(preferred.provider).catch(() => undefined);
+    if (auth) return preferred;
   }
   const available = await models.getAvailable();
   if (available.length === 0) return fallback;
@@ -329,13 +648,8 @@ export async function listAvailableProviders(models: MutableModels): Promise<Pro
     byProvider.set(m.provider, list);
   }
 
-  const orderIndex = (slug: string): number => {
-    const idx = (PREFERRED_PROVIDER_ORDER as readonly string[]).indexOf(slug);
-    return idx === -1 ? 999 : idx;
-  };
-
   return [...byProvider.entries()]
-    .sort(([a], [b]) => orderIndex(a) - orderIndex(b) || a.localeCompare(b))
+    .sort(([a], [b]) => providerOrderIndex(a) - providerOrderIndex(b) || a.localeCompare(b))
     .map(([slug, list]) => ({
       slug,
       name: models.getProvider(slug)?.name ?? slug,

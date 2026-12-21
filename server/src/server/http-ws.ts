@@ -553,9 +553,34 @@ export class GyrServer {
         return { ok: true };
       }
 
-      // Models
+      // Models & Providers
       case "model.list":
         return await rt.listModels();
+      case "provider.list":
+        return { providers: await rt.listProviders() };
+      case "provider.set": {
+        const provider = requireString(params.provider, "provider");
+        const apiKey = asOptionalString(params.api_key);
+        const baseUrl = asOptionalString(params.base_url);
+        const modelsRaw = Array.isArray(params.models)
+          ? params.models.filter((m): m is string => typeof m === "string")
+          : asOptionalString(params.models)
+              ?.split(",")
+              .map((s: string) => s.trim())
+              .filter(Boolean);
+        const adoptExternal = Boolean(params.adopt_external);
+        return await rt.setProvider({
+          provider,
+          api_key: apiKey,
+          base_url: baseUrl,
+          models: modelsRaw,
+          adopt_external: adoptExternal,
+        });
+      }
+      case "provider.remove": {
+        const provider = requireString(params.provider, "provider");
+        return await rt.removeProvider(provider);
+      }
 
       // Scheduled Jobs
       case "cron.list":

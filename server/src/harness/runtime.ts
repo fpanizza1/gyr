@@ -47,12 +47,18 @@ import { createCodingTools, imageLimits, type ImageProcessor } from "@earendil-w
 import type { GyrConfig } from "../config.js";
 import { MemoryStore, type MemoryCategory, type MemoryRecord } from "../memory/store.js";
 import {
-  buildModels,
+  buildModelsWithStore,
   completeCheapText,
+  configureProvider,
+  GyrCredentialStore,
   listAvailableProviders,
+  listProviderCatalog,
+  removeConfiguredProvider,
   resolveCheapModel,
   resolveDefaultModel,
+  type ProviderCatalogEntry,
   type ProviderListing,
+  type SetProviderInput,
 } from "../providers.js";
 import { isSilenceReply, PushService } from "../push/talaria.js";
 import { CronScheduler } from "../scheduler/cron.js";
@@ -418,6 +424,7 @@ function computeContextUsage(usage: Usage | undefined, contextWindow: number): C
 export class GyrRuntime {
   readonly config: GyrConfig;
   readonly models: MutableModels;
+  readonly credentialStore: GyrCredentialStore;
   readonly vault: SecretVault;
   readonly memory: MemoryStore;
   readonly skills: SkillStore;
@@ -447,6 +454,7 @@ export class GyrRuntime {
     config: GyrConfig;
     inMemory: boolean;
     models: MutableModels;
+    credentialStore: GyrCredentialStore;
     vault: SecretVault;
     memory: MemoryStore;
     skills: SkillStore;
@@ -464,6 +472,7 @@ export class GyrRuntime {
     this.config = deps.config;
     this.#inMemory = deps.inMemory;
     this.models = deps.models;
+    this.credentialStore = deps.credentialStore;
     this.vault = deps.vault;
     this.memory = deps.memory;
     this.skills = deps.skills;
@@ -538,7 +547,11 @@ export class GyrRuntime {
     const prompts = new PromptBroker();
     const processManager = new ProcessManager();
     const mcpManager = new McpManager(config, vault);
-    const models = opts.models ?? buildModels(config);
+    const built = opts.models
+      ? { models: opts.models, credentialStore: new GyrCredentialStore(config.dataDir) }
+      : buildModelsWithStore(config);
+    const models = built.models;
+    const credentialStore = built.credentialStore;
 
     let defaultModel: ModelRef | undefined;
     let cheapModel: ModelRef | undefined;
@@ -663,6 +676,7 @@ export class GyrRuntime {
       config,
       inMemory,
       models,
+      credentialStore,
       vault,
       memory,
       skills,
@@ -769,14 +783,18 @@ export class GyrRuntime {
     return this.#uploads.get(id);
   }
 
-  // --- Models ---
+  // --- Models & Providers ---
 
   async listModels(): Promise<{
     providers: ProviderListing[];
+    catalog: ProviderCatalogEntry[];
     default: ModelRef | undefined;
     cheap: ModelRef | undefined;
   }> {
-    const providers = await listAvailableProviders(this.models);
+    const [providers, catalog] = await Promise.all([
+      listAvailableProviders(this.models),
+      listProviderCatalog(this.models, this.credentialStore),
+    ]);
     if (!this.#defaultModel) {
       this.#defaultModel = await resolveDefaultModel(this.models, this.config.defaultModel).catch(() => undefined);
     }
@@ -787,9 +805,58 @@ export class GyrRuntime {
     }
     return {
       providers,
+      catalog,
       default: this.#defaultModel,
       cheap: this.#cheapModel,
     };
+  }
+
+  async listProviders(): Promise<ProviderCatalogEntry[]> {
+    return await listProviderCatalog(this.models, this.credentialStore);
+  }
+
+  async setProvider(input: SetProviderInput): Promise<{
+    ok: true;
+    providers: ProviderListing[];
+    catalog: ProviderCatalogEntry[];
+    default: ModelRef | undefined;
+    cheap: ModelRef | undefined;
+  }> {
+    await configureProvider(this.models, this.credentialStore, input);
+    this.#defaultModel = await resolveDefaultModel(this.models, this.#defaultModel ?? this.config.defaultModel).catch(
+      () => this.#defaultModel,
+    );
+    this.#cheapModel = await resolveCheapModel(
+      this.models,
+      this.#cheapModel ?? this.config.cheapModel,
+      this.#defaultModel,
+    ).catch(() => this.#defaultModel);
+    return { ok: true, ...(await this.listModels()) };
+  }
+
+  async removeProvider(provider: string): Promise<{
+    ok: true;
+    providers: ProviderListing[];
+    catalog: ProviderCatalogEntry[];
+    default: ModelRef | undefined;
+    cheap: ModelRef | undefined;
+  }> {
+    await removeConfiguredProvider(this.models, this.credentialStore, provider);
+    if (this.#defaultModel?.provider === provider) {
+      this.#defaultModel = undefined;
+    }
+    if (this.#cheapModel?.provider === provider) {
+      this.#cheapModel = undefined;
+    }
+    this.#defaultModel = await resolveDefaultModel(this.models, this.#defaultModel ?? this.config.defaultModel).catch(
+      () => undefined,
+    );
+    this.#cheapModel = await resolveCheapModel(
+      this.models,
+      this.#cheapModel ?? this.config.cheapModel,
+      this.#defaultModel,
+    ).catch(() => this.#defaultModel);
+    return { ok: true, ...(await this.listModels()) };
   }
 
   // --- Sessions ---

@@ -84,10 +84,23 @@ pub(crate) struct State {
     pub(crate) model_menu: bool,
     /// The searchable "Manage models" popup dialog is open.
     pub(crate) models_dialog: bool,
+    /// Active tab inside the "Manage models" dialog (Models vs Providers).
+    pub(crate) models_tab: ModelsTab,
     /// Search filter inside the "Manage models" dialog.
     pub(crate) model_filter: TextEdit,
     /// Optional provider slug filter inside the "Manage models" dialog (`None` = All).
     pub(crate) model_provider_filter: Option<String>,
+    /// Search filter inside the Providers tab.
+    pub(crate) provider_filter: TextEdit,
+    /// Provider currently being added or edited in the Providers tab.
+    pub(crate) editing_provider: Option<String>,
+    pub(crate) provider_key: TextEdit,
+    pub(crate) provider_url: TextEdit,
+    pub(crate) provider_models: TextEdit,
+    /// Provider whose Remove button asks for a second confirmation press.
+    pub(crate) confirm_remove_provider: Option<String>,
+    /// Last `h.models.provider_seq` observed when syncing the inline provider form.
+    provider_form_seq: u64,
     /// The chat being renamed in the sidebar.
     renaming: Option<String>,
     rename: TextEdit,
@@ -186,6 +199,13 @@ const POPUP_SECS: u64 = 3;
 
 /// Below this window width the sidebar and the page take turns on screen.
 const NARROW: f32 = 720.0;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ModelsTab {
+    #[default]
+    Models,
+    Providers,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Page {
@@ -631,10 +651,41 @@ impl State {
     pub(crate) fn open_models_dialog(&mut self, provider: Option<String>) {
         self.model_menu = false;
         self.models_dialog = true;
+        self.models_tab = ModelsTab::Models;
         self.model_provider_filter = provider;
         self.model_filter.focused = true;
+        self.confirm_remove_provider = None;
         if !self.h.models.loaded || self.h.models.error.is_some() {
             self.h.load_models();
+        }
+    }
+
+    pub(crate) fn open_providers_dialog(&mut self) {
+        self.model_menu = false;
+        self.models_dialog = true;
+        self.models_tab = ModelsTab::Providers;
+        self.provider_filter.focused = true;
+        self.confirm_remove_provider = None;
+        if !self.h.models.loaded || self.h.models.error.is_some() {
+            self.h.load_models();
+        }
+    }
+
+    pub(crate) fn start_edit_provider(&mut self, id: &str, existing_url: &str) {
+        self.editing_provider = Some(id.to_owned());
+        self.confirm_remove_provider = None;
+        self.h.models.provider_error = None;
+        self.provider_key = TextEdit::new("");
+        self.provider_url = TextEdit::new(if existing_url.is_empty() {
+            "http://127.0.0.1:11434/v1"
+        } else {
+            existing_url
+        });
+        self.provider_models = TextEdit::new("");
+        if id == "local" {
+            self.provider_url.focused = true;
+        } else {
+            self.provider_key.focused = true;
         }
     }
 
@@ -649,6 +700,13 @@ impl State {
 
     pub(crate) fn on_inbound(&mut self, ev: net::Inbound) -> bool {
         let changed = self.h.on_inbound(ev);
+        if self.h.models.provider_seq != self.provider_form_seq {
+            self.provider_form_seq = self.h.models.provider_seq;
+            self.editing_provider = None;
+            self.confirm_remove_provider = None;
+            self.provider_key = TextEdit::new("");
+            self.provider_models = TextEdit::new("");
+        }
         self.sync_toast_timer();
         if let Some((title, detail, error)) = self.h.flash.take() {
             self.popups += 1;
@@ -2881,7 +2939,11 @@ fn model_picker(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     } else if m.loading || !m.loaded {
         menu = menu.item(MenuItem::new("Loading models…").disabled(true));
     } else if m.providers.is_empty() {
-        menu = menu.item(MenuItem::new("No providers are set up on this Gyr server").disabled(true));
+        menu = menu.item(
+            MenuItem::new("No providers set up")
+                .description("Click to add a provider")
+                .on_select(|s: &mut State| s.open_providers_dialog()),
+        );
     } else if visible.is_empty() {
         menu = menu.item(
             MenuItem::new("All models are hidden")
@@ -3830,12 +3892,23 @@ fn models_section(s: &State, k: &Kit) -> El {
         );
     }
     if m.providers.is_empty() {
-        return body.child(
-            text("No providers are set up on this Gyr server.")
-                .font(k.ty.small)
-                .color(c.text_faint)
-                .wrap(),
-        );
+        return body
+            .child(
+                text("No providers are set up on this Gyr server yet.")
+                    .font(k.ty.small)
+                    .color(c.text_faint)
+                    .wrap(),
+            )
+            .child(
+                row().gap(8.0).child(
+                    Button::new("Add a provider…")
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State| s.open_providers_dialog())
+                        .build(k)
+                        .key("models-providers"),
+                ),
+            );
     }
 
     let mut pills = row().w_full().gap(6.0).flex_wrap();
@@ -3854,14 +3927,27 @@ fn models_section(s: &State, k: &Kit) -> El {
     }
     body = body.child(pills);
 
-    let mut actions = row().w_full().gap(8.0).center_y().child(
-        Button::new("Manage models…")
-            .variant(ButtonVariant::Contrast)
-            .control_size(ControlSize::Small)
-            .on_press(|s: &mut State| s.open_models_dialog(None))
-            .build(k)
-            .key("models-manage"),
-    );
+    let mut actions = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            Button::new("Manage models…")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.open_models_dialog(None))
+                .build(k)
+                .key("models-manage"),
+        )
+        .child(
+            Button::new("Providers")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.open_providers_dialog())
+                .build(k)
+                .key("models-providers"),
+        );
     if s.cfg.has_hidden_models() {
         actions = actions.child(
             Button::new("Show all")
@@ -3878,12 +3964,117 @@ fn models_section(s: &State, k: &Kit) -> El {
     body.child(actions)
 }
 
-/// Searchable, provider-filterable modal popup for managing which models appear in the chat picker.
+/// Searchable, provider-filterable modal popup for managing models AND adding/removing providers.
 fn models_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let c = &k.c;
     let m = &s.h.models;
     let total_models: usize = m.providers.iter().map(|p| p.models.len()).sum();
     let visible_models: usize = s.cfg.visible_providers(&m.providers).iter().map(|p| p.models.len()).sum();
+    let configured_providers = if m.catalog.is_empty() {
+        m.providers.len()
+    } else {
+        m.catalog.iter().filter(|p| p.configured).count()
+    };
+
+    let tab_bar = SegmentedControl::new(
+        &[format!("Models ({visible_models})"), format!("Providers ({configured_providers})")],
+        Some(usize::from(s.models_tab == ModelsTab::Providers)),
+    )
+    .label("View")
+    .width(None)
+    .on_pick(|s: &mut State, i, _| {
+        s.models_tab = if i == 1 { ModelsTab::Providers } else { ModelsTab::Models };
+        s.confirm_remove_provider = None;
+        if s.models_tab == ModelsTab::Providers {
+            s.provider_filter.focused = true;
+            s.model_filter.focused = false;
+        } else {
+            s.model_filter.focused = true;
+            s.provider_filter.focused = false;
+        }
+    })
+    .build(k)
+    .key("models-dialog-tab");
+
+    let tab_content = match s.models_tab {
+        ModelsTab::Models => models_dialog_models_tab(s, k, total_models, visible_models),
+        ModelsTab::Providers => models_dialog_providers_tab(s, k),
+    };
+
+    let dialog_body = col()
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .gap(10.0)
+        .child(tab_bar)
+        .child(tab_content);
+
+    let footer_text = match s.models_tab {
+        ModelsTab::Models => {
+            if total_models == 0 {
+                String::new()
+            } else {
+                format!("{visible_models} of {total_models} models shown")
+            }
+        }
+        ModelsTab::Providers => format!("{configured_providers} providers connected"),
+    };
+
+    let mut footer = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(text(footer_text).font(k.ty.small).color(c.text_faint).grow(1.0).shrink().truncate());
+    if s.models_tab == ModelsTab::Models && s.cfg.has_hidden_models() {
+        footer = footer.child(
+            Button::new("Show all")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| {
+                    s.cfg.show_all_models();
+                    s.save_config();
+                })
+                .build(k)
+                .key("models-dialog-show-all"),
+        );
+    }
+    footer = footer.child(
+        Button::new("Done")
+            .variant(ButtonVariant::Contrast)
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut State| {
+                s.models_dialog = false;
+                s.model_filter.focused = false;
+                s.provider_filter.focused = false;
+                s.editing_provider = None;
+                s.confirm_remove_provider = None;
+            })
+            .build(k)
+            .key("models-dialog-done"),
+    );
+
+    Dialog::new("models-dialog", "Models & providers")
+        .description("Search and pick visible models, or connect and remove AI providers.")
+        .open(s.models_dialog)
+        .width(660.0)
+        .height(600.0)
+        .body_padded(true)
+        .on_close(|s: &mut State| {
+            s.models_dialog = false;
+            s.model_filter.focused = false;
+            s.provider_filter.focused = false;
+            s.editing_provider = None;
+            s.confirm_remove_provider = None;
+        })
+        .child(dialog_body)
+        .footer(footer)
+        .build(k, layer);
+}
+
+fn models_dialog_models_tab(s: &State, k: &Kit, total_models: usize, visible_models: usize) -> El {
+    let c = &k.c;
+    let m = &s.h.models;
 
     let search = TextInput::new(&s.model_filter)
         .placeholder("Search models or providers…")
@@ -3950,7 +4141,22 @@ fn models_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 .child(text("Loading models…").font(k.ty.small).color(c.text_faint)),
         );
     } else if m.providers.is_empty() {
-        list = list.child(text("No providers are set up on this Gyr server.").font(k.ty.small).color(c.text_faint).wrap());
+        list = list.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .py(12.0)
+                .child(text("No providers connected yet.").font(k.ty.small).color(c.text_faint).grow(1.0))
+                .child(
+                    Button::new("Add a provider")
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State| s.models_tab = ModelsTab::Providers)
+                        .build(k)
+                        .key("models-empty-add-provider"),
+                ),
+        );
     } else {
         for p in &m.providers {
             if let Some(filter_slug) = &s.model_provider_filter
@@ -4098,7 +4304,7 @@ fn models_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .scroll(ScrollSpec { stick_bottom: false })
         .child(list);
 
-    let dialog_body = col()
+    col()
         .w_full()
         .grow(1.0)
         .shrink()
@@ -4107,62 +4313,305 @@ fn models_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .child(search)
         .child(chips)
         .child(el().w_full().h(1.0).fill(c.border_base))
-        .child(scroll_list);
+        .child(scroll_list)
+}
 
-    let mut footer = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(
-            text(if total_models == 0 {
-                String::new()
-            } else {
-                format!("{visible_models} of {total_models} models shown")
-            })
-            .font(k.ty.small)
-            .color(c.text_faint)
-            .grow(1.0)
-            .shrink()
-            .truncate(),
-        );
-    if s.cfg.has_hidden_models() {
-        footer = footer.child(
-            Button::new("Show all")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut State| {
-                    s.cfg.show_all_models();
-                    s.save_config();
-                })
-                .build(k)
-                .key("models-dialog-show-all"),
+fn models_dialog_providers_tab(s: &State, k: &Kit) -> El {
+    let c = &k.c;
+    let m = &s.h.models;
+
+    let search = TextInput::new(&s.provider_filter)
+        .placeholder("Search providers (OpenAI, Anthropic, Google, Ollama…)")
+        .width(None)
+        .leading_icon(&rune_kit::glyphs::SEARCH)
+        .clear_button()
+        .on_edit(|s: &mut State| &mut s.provider_filter)
+        .build(k)
+        .key("providers-search");
+
+    let words: Vec<String> = s.provider_filter.text.to_lowercase().split_whitespace().map(str::to_owned).collect();
+    let matches_query = |p: &hermes::ProviderCatalogEntry| {
+        if words.is_empty() {
+            return true;
+        }
+        let hay = format!("{} {} {}", p.name.to_lowercase(), p.id.to_lowercase(), p.kind.to_lowercase());
+        words.iter().all(|w| hay.contains(w))
+    };
+
+    let mut list = col().w_full().gap(10.0);
+    if let Some(err) = &m.provider_error {
+        list = list.child(
+            text(err.clone())
+                .font(k.ty.small)
+                .color(c.danger.fg)
+                .wrap()
+                .selectable(true)
+                .key("provider-error"),
         );
     }
-    footer = footer.child(
-        Button::new("Done")
-            .variant(ButtonVariant::Contrast)
-            .control_size(ControlSize::Small)
-            .on_press(|s: &mut State| {
-                s.models_dialog = false;
-                s.model_filter.focused = false;
-            })
-            .build(k)
-            .key("models-dialog-done"),
-    );
 
-    Dialog::new("models-dialog", "Manage models")
-        .description("Toggle entire providers or pick individual models for the chat selector.")
-        .open(s.models_dialog)
-        .width(640.0)
-        .height(580.0)
-        .body_padded(true)
-        .on_close(|s: &mut State| {
-            s.models_dialog = false;
-            s.model_filter.focused = false;
-        })
-        .child(dialog_body)
-        .footer(footer)
-        .build(k, layer);
+    if m.loading || !m.loaded {
+        list = list.child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .py(12.0)
+                .child(rune_kit::Spinner::new().build(k))
+                .child(text("Loading providers…").font(k.ty.small).color(c.text_faint)),
+        );
+    } else if m.catalog.is_empty() {
+        list = list.child(
+            text("This server doesn't support managing providers from the app yet.")
+                .font(k.ty.small)
+                .color(c.text_faint)
+                .wrap(),
+        );
+    } else {
+        let connected: Vec<&hermes::ProviderCatalogEntry> = m.catalog.iter().filter(|p| p.configured && matches_query(p)).collect();
+        let available: Vec<&hermes::ProviderCatalogEntry> = m.catalog.iter().filter(|p| !p.configured && matches_query(p)).collect();
+
+        let render_row = |p: &hermes::ProviderCatalogEntry| -> El {
+            let pname = if p.name.is_empty() { p.id.clone() } else { p.name.clone() };
+            let editing = s.editing_provider.as_deref() == Some(p.id.as_str());
+            let busy = m.saving_provider.as_deref() == Some(p.id.as_str());
+            let confirming = s.confirm_remove_provider.as_deref() == Some(p.id.as_str());
+
+            let meta = if p.configured {
+                let models_lbl = if p.model_count == 1 {
+                    "1 model".to_owned()
+                } else {
+                    format!("{} models", p.model_count)
+                };
+                if p.source.is_empty() {
+                    models_lbl
+                } else {
+                    format!("{models_lbl} · {}", p.source)
+                }
+            } else if p.kind == "local" {
+                "Ollama, vLLM, llama.cpp or any OpenAI-compatible server".to_owned()
+            } else {
+                format!("{} models available", p.model_count)
+            };
+
+            let mut actions = row().gap(6.0).center_y();
+            if busy {
+                actions = actions.child(rune_kit::Spinner::new().build(k));
+            } else if p.configured {
+                let (id_edit, url_edit) = (p.id.clone(), p.base_url.clone());
+                let id_rm = p.id.clone();
+                actions = actions
+                    .child(
+                        Button::new(if editing { "Cancel" } else { "Edit" })
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut State| {
+                                if s.editing_provider.as_deref() == Some(id_edit.as_str()) {
+                                    s.editing_provider = None;
+                                } else {
+                                    s.start_edit_provider(&id_edit, &url_edit);
+                                }
+                            })
+                            .build(k)
+                            .key(format!("provider-edit-{}", p.id)),
+                    )
+                    .child(
+                        Button::new(if confirming { "Remove?" } else { "Remove" })
+                            .variant(if confirming { ButtonVariant::Danger } else { ButtonVariant::GhostMuted })
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut State| {
+                                if s.confirm_remove_provider.as_deref() == Some(id_rm.as_str()) {
+                                    s.confirm_remove_provider = None;
+                                    s.h.provider_remove(&id_rm);
+                                } else {
+                                    s.confirm_remove_provider = Some(id_rm.clone());
+                                }
+                            })
+                            .build(k)
+                            .key(format!("provider-remove-{}", p.id)),
+                    );
+            } else {
+                if p.external_available {
+                    let id_ext = p.id.clone();
+                    actions = actions.child(
+                        Button::new("Use Claude Pro")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut State| s.h.provider_set(&id_ext, "", "", "", true))
+                            .build(k)
+                            .key(format!("provider-adopt-{}", p.id)),
+                    );
+                }
+                let (id_add, url_add) = (p.id.clone(), p.base_url.clone());
+                actions = actions.child(
+                    Button::new(if editing { "Cancel" } else { "Add" })
+                        .variant(if editing { ButtonVariant::Ghost } else { ButtonVariant::Neutral })
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State| {
+                            if s.editing_provider.as_deref() == Some(id_add.as_str()) {
+                                s.editing_provider = None;
+                            } else {
+                                s.start_edit_provider(&id_add, &url_add);
+                            }
+                        })
+                        .build(k)
+                        .key(format!("provider-add-{}", p.id)),
+                );
+            }
+
+            let top = row()
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            row()
+                                .gap(8.0)
+                                .center_y()
+                                .child(text(pname.clone()).font(k.ty.ui_medium).color(c.text_base).truncate().shrink())
+                                .children((p.id != pname).then(|| text(p.id.clone()).font(k.ty.mono).color(c.text_faint).truncate().shrink())),
+                        )
+                        .child(text(meta).font(k.ty.small).color(c.text_faint).truncate()),
+                )
+                .child(actions);
+
+            let mut card = col()
+                .w_full()
+                .gap(8.0)
+                .px(12.0)
+                .py(10.0)
+                .radius(8.0)
+                .fill(c.layer_02)
+                .border(1.0, c.border_base)
+                .child(top);
+
+            if editing {
+                let id_save = p.id.clone();
+                let is_local = p.kind == "local";
+                let mut form = col().w_full().gap(8.0).pt(4.0);
+                if is_local {
+                    form = form
+                        .child(
+                            TextInput::new(&s.provider_url)
+                                .label("Server URL")
+                                .placeholder("http://127.0.0.1:11434/v1")
+                                .width(None)
+                                .on_edit(|s: &mut State| &mut s.provider_url)
+                                .build(k)
+                                .key("provider-form-url"),
+                        )
+                        .child(
+                            TextInput::new(&s.provider_key)
+                                .label("API key (optional)")
+                                .placeholder("Leave blank if not required")
+                                .secure()
+                                .width(None)
+                                .on_edit(|s: &mut State| &mut s.provider_key)
+                                .build(k)
+                                .key("provider-form-key"),
+                        )
+                        .child(
+                            TextInput::new(&s.provider_models)
+                                .label("Models (optional)")
+                                .placeholder("Leave blank to auto-detect, or comma-separated IDs")
+                                .width(None)
+                                .on_edit(|s: &mut State| &mut s.provider_models)
+                                .build(k)
+                                .key("provider-form-models"),
+                        );
+                } else {
+                    let id_sub = p.id.clone();
+                    form = form.child(
+                        TextInput::new(&s.provider_key)
+                            .label("API key")
+                            .placeholder(format!("Paste your {pname} API key"))
+                            .secure()
+                            .width(None)
+                            .on_edit(|s: &mut State| &mut s.provider_key)
+                            .on_submit(move |s: &mut State, _| {
+                                let key = s.provider_key.text.clone();
+                                if !key.trim().is_empty() {
+                                    s.h.provider_set(&id_sub, &key, "", "", false);
+                                }
+                            })
+                            .build(k)
+                            .key("provider-form-key"),
+                    );
+                }
+                let can_save = if is_local {
+                    !s.provider_url.text.trim().is_empty()
+                } else {
+                    !s.provider_key.text.trim().is_empty()
+                };
+                let mut save_btn = Button::new(if busy { "Saving…" } else { "Save" })
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Small);
+                if can_save && !busy {
+                    save_btn = save_btn.on_press(move |s: &mut State| {
+                        let key = s.provider_key.text.clone();
+                        let url = if is_local { s.provider_url.text.clone() } else { String::new() };
+                        let mods = if is_local { s.provider_models.text.clone() } else { String::new() };
+                        s.h.provider_set(&id_save, &key, &url, &mods, false);
+                    });
+                }
+                form = form.child(
+                    row()
+                        .gap(8.0)
+                        .child(save_btn.build(k).key("provider-form-save"))
+                        .child(
+                            Button::new("Cancel")
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press(|s: &mut State| {
+                                    s.editing_provider = None;
+                                    s.h.models.provider_error = None;
+                                })
+                                .build(k)
+                                .key("provider-form-cancel"),
+                        ),
+                );
+                card = card.child(form);
+            }
+            card.key(format!("provider-card-{}", p.id))
+        };
+
+        if !connected.is_empty() {
+            list = list.child(text("Connected").font(k.ty.small_medium).color(c.text_muted).px(2.0));
+            for p in connected {
+                list = list.child(render_row(p));
+            }
+        }
+        if !available.is_empty() {
+            list = list.child(text("Available to add").font(k.ty.small_medium).color(c.text_muted).px(2.0).pt(4.0));
+            for p in available {
+                list = list.child(render_row(p));
+            }
+        }
+        if m.catalog.iter().filter(|p| matches_query(p)).count() == 0 {
+            list = list.child(text("No matching providers").font(k.ty.small).color(c.text_faint).py(12.0));
+        }
+    }
+
+    let scroll_list = col()
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(list);
+
+    col()
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .gap(10.0)
+        .child(search)
+        .child(el().w_full().h(1.0).fill(c.border_base))
+        .child(scroll_list)
 }
 
 /// The connection's state, as a dot, a line and (when it failed) the reason.
@@ -4678,8 +5127,16 @@ fn new_state(net: Net, cfg: Config) -> State {
         renaming: None,
         model_menu: false,
         models_dialog: false,
+        models_tab: ModelsTab::Models,
         model_filter: TextEdit::new(""),
         model_provider_filter: None,
+        provider_filter: TextEdit::new(""),
+        editing_provider: None,
+        provider_key: TextEdit::new(""),
+        provider_url: TextEdit::new("http://127.0.0.1:11434/v1"),
+        provider_models: TextEdit::new(""),
+        confirm_remove_provider: None,
+        provider_form_seq: 0,
         rename: TextEdit::new(""),
         cron_form: CronForm::default(),
         skill_filter: TextEdit::new(""),

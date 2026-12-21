@@ -52,12 +52,31 @@ pub struct Provider {
     pub models: Vec<String>,
 }
 
+/// One supported LLM provider in the server's provider catalog (`model.list` / `provider.list`).
+#[derive(Clone, Debug, Default)]
+pub struct ProviderCatalogEntry {
+    pub id: String,
+    pub name: String,
+    pub configured: bool,
+    pub source: String,
+    pub model_count: usize,
+    /// `"api_key"` or `"local"`.
+    pub kind: String,
+    pub base_url: String,
+    pub external_available: bool,
+}
+
 /// The model picker's inventory (`model.list`).
 #[derive(Default)]
 pub struct Models {
     pub providers: Vec<Provider>,
+    pub catalog: Vec<ProviderCatalogEntry>,
     pub loaded: bool,
     pub loading: bool,
+    pub saving_provider: Option<String>,
+    pub provider_error: Option<String>,
+    /// Incremented after every successful `provider.set` or `provider.remove`.
+    pub provider_seq: u64,
     pub error: Option<String>,
     /// The server's default `(provider, model)`: what a new chat starts on.
     pub default: Option<(String, String)>,
@@ -515,6 +534,8 @@ enum Pending {
     Search(String),
     ModelList,
     ModelSet { chat: String, before: Option<(String, String)> },
+    ProviderSet { id: String },
+    ProviderRemove { id: String },
     Edit { chat: String, text: String },
     Rewind { chat: String },
     Fork { parent: String },
@@ -1639,6 +1660,91 @@ impl Hermes {
         self.call("model.list", json!({}), Pending::ModelList);
     }
 
+    pub fn provider_set(&mut self, provider: &str, api_key: &str, base_url: &str, models: &str, adopt_external: bool) {
+        if self.conn != Conn::Connected || self.models.saving_provider.is_some() {
+            return;
+        }
+        self.models.saving_provider = Some(provider.to_owned());
+        self.models.provider_error = None;
+        let mut params = json!({ "provider": provider });
+        if adopt_external {
+            params["adopt_external"] = json!(true);
+        }
+        if !api_key.trim().is_empty() {
+            params["api_key"] = json!(api_key.trim());
+        }
+        if !base_url.trim().is_empty() {
+            params["base_url"] = json!(base_url.trim());
+        }
+        if !models.trim().is_empty() {
+            params["models"] = json!(models.trim());
+        }
+        self.call("provider.set", params, Pending::ProviderSet { id: provider.to_owned() });
+    }
+
+    pub fn provider_remove(&mut self, provider: &str) {
+        if self.conn != Conn::Connected || self.models.saving_provider.is_some() {
+            return;
+        }
+        self.models.saving_provider = Some(provider.to_owned());
+        self.models.provider_error = None;
+        self.call(
+            "provider.remove",
+            json!({ "provider": provider }),
+            Pending::ProviderRemove { id: provider.to_owned() },
+        );
+    }
+
+    fn apply_model_list(&mut self, r: &Value) {
+        self.models.loading = false;
+        self.models.loaded = true;
+        self.models.error = None;
+        self.models.providers = r
+            .get("providers")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|p| {
+                        let models: Vec<String> = p
+                            .get("models")?
+                            .as_array()?
+                            .iter()
+                            .filter_map(|m| m.as_str().map(str::to_owned))
+                            .collect();
+                        (!models.is_empty()).then(|| Provider {
+                            slug: str_of(p, "slug"),
+                            name: str_of(p, "name"),
+                            models,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(cat) = r.get("catalog").and_then(Value::as_array) {
+            self.models.catalog = cat
+                .iter()
+                .filter_map(|p| {
+                    let id = non_empty(str_of(p, "id"))?;
+                    Some(ProviderCatalogEntry {
+                        id,
+                        name: str_of(p, "name"),
+                        configured: p.get("configured").and_then(Value::as_bool).unwrap_or(false),
+                        source: str_of(p, "source"),
+                        model_count: p.get("model_count").and_then(Value::as_u64).unwrap_or(0) as usize,
+                        kind: non_empty(str_of(p, "kind")).unwrap_or_else(|| "api_key".into()),
+                        base_url: str_of(p, "base_url"),
+                        external_available: p.get("external_available").and_then(Value::as_bool).unwrap_or(false),
+                    })
+                })
+                .collect();
+        }
+        self.models.default = r.get("default").and_then(|d| {
+            let prov = str_of(d, "provider");
+            let model = non_empty(str_of(d, "modelId")).or_else(|| non_empty(str_of(d, "model")))?;
+            Some((prov, model))
+        });
+    }
+
     pub fn current_model(&self) -> Option<(String, String)> {
         match self.selected.as_deref() {
             None | Some(DRAFT) => self.draft_model.clone().or_else(|| self.models.default.clone()),
@@ -2055,35 +2161,21 @@ impl Hermes {
                 self.refresh_archived();
             }
             Pending::ModelList => {
-                self.models.loading = false;
-                self.models.loaded = true;
-                self.models.error = None;
-                self.models.providers = r
-                    .get("providers")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|p| {
-                                let models: Vec<String> = p
-                                    .get("models")?
-                                    .as_array()?
-                                    .iter()
-                                    .filter_map(|m| m.as_str().map(str::to_owned))
-                                    .collect();
-                                (!models.is_empty()).then(|| Provider {
-                                    slug: str_of(p, "slug"),
-                                    name: str_of(p, "name"),
-                                    models,
-                                })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                self.models.default = r.get("default").and_then(|d| {
-                    let prov = str_of(d, "provider");
-                    let model = non_empty(str_of(d, "modelId")).or_else(|| non_empty(str_of(d, "model")))?;
-                    Some((prov, model))
-                });
+                self.apply_model_list(&r);
+            }
+            Pending::ProviderSet { id } => {
+                self.models.saving_provider = None;
+                self.models.provider_error = None;
+                self.models.provider_seq += 1;
+                self.apply_model_list(&r);
+                self.toast(format!("Saved provider {id}"), false);
+            }
+            Pending::ProviderRemove { id } => {
+                self.models.saving_provider = None;
+                self.models.provider_error = None;
+                self.models.provider_seq += 1;
+                self.apply_model_list(&r);
+                self.toast(format!("Removed provider {id}"), false);
             }
             Pending::ModelSet { chat, .. } => {
                 if let Some(session) = r.get("session") {
@@ -2349,6 +2441,10 @@ impl Hermes {
             Pending::ModelSet { chat, before } => {
                 self.hand_over_pick(&chat, &before);
                 self.toast(format!("Couldn't switch the model: {msg}"), true);
+            }
+            Pending::ProviderSet { .. } | Pending::ProviderRemove { .. } => {
+                self.models.saving_provider = None;
+                self.models.provider_error = Some(msg);
             }
             Pending::Search(q) if q != self.search_want => {}
             Pending::Search(_) => {
