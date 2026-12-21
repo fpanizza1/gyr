@@ -8,7 +8,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import { MAX_UPLOAD_BYTES, type GyrRuntime } from "../harness/runtime.js";
 import type { CronJob, ServerEvent } from "../types.js";
 
-const SERVER_VERSION = "0.1.0";
+const SERVER_VERSION = "0.0.1";
 const HEARTBEAT_INTERVAL_MS = 15_000;
 
 const MIME_TYPES: Record<string, string> = {
