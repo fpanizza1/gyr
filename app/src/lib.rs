@@ -1901,7 +1901,7 @@ fn item_view(
             if !name.trim().is_empty() {
                 line = line.child(text(name.clone()).font(k.ty.mono).color(c.text_muted).truncate());
             }
-            let detail = if !summary.is_empty() { summary } else { context };
+            let detail = if !context.is_empty() { context } else { summary };
             if !detail.is_empty() {
                 // The detail gives way first, so the name stays readable.
                 line = line.child(text(detail.clone()).font(k.ty.small).color(c.text_faint).truncate().shrink_by(1000.0));
