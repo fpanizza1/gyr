@@ -35,6 +35,9 @@
             android:icon="@mipmap/ic_launcher_mint"
             android:enabled="true"
             android:exported="true">
+            <meta-data
+                android:name="dev.rune.lib_name"
+                android:value="gyr" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -46,6 +49,9 @@
             android:icon="@mipmap/ic_launcher_amber"
             android:enabled="false"
             android:exported="true">
+            <meta-data
+                android:name="dev.rune.lib_name"
+                android:value="gyr" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -57,6 +63,9 @@
             android:icon="@mipmap/ic_launcher_ice"
             android:enabled="false"
             android:exported="true">
+            <meta-data
+                android:name="dev.rune.lib_name"
+                android:value="gyr" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -68,6 +77,9 @@
             android:icon="@mipmap/ic_launcher_crimson"
             android:enabled="false"
             android:exported="true">
+            <meta-data
+                android:name="dev.rune.lib_name"
+                android:value="gyr" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -79,6 +91,9 @@
             android:icon="@mipmap/ic_launcher_titanium"
             android:enabled="false"
             android:exported="true">
+            <meta-data
+                android:name="dev.rune.lib_name"
+                android:value="gyr" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
