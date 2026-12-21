@@ -25,5 +25,5 @@ project whose `google-services.json` the APK is built with). Its role only needs
 `Firebase Cloud Messaging API Admin`. To serve it from your own domain, add a route or custom domain
 for the Worker in the Cloudflare dashboard (or `routes` in `wrangler.toml`).
 
-A fork of Talaria built with its own Firebase project runs its own relay, and its servers set
-`TALARIA_RELAY_URL` to it.
+Gyr uses its own Firebase project (`gyr-agent`), so it runs its own relay (`gyr-push`) and its
+servers set `GYR_PUSH_RELAY_URL` to it.

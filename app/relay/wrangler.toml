@@ -1,6 +1,6 @@
 # Talaria's push relay: Hermes servers POST encrypted pushes here, and the relay hands them to
 # Firebase Cloud Messaging with the one service-account key. Deploy: see relay/README.md.
-name = "talaria-push"
+name = "gyr-push"
 main = "src/index.js"
 compatibility_date = "2026-11-01"
 workers_dev = true

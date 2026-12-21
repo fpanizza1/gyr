@@ -170,7 +170,7 @@ export function loadConfig(overrides?: Partial<{ dataDir: string; port: number; 
       bin: process.env.GYR_BROWSER_BIN?.trim() || "agent-browser",
     },
     push: {
-      relayUrl: (process.env.GYR_PUSH_RELAY_URL ?? "https://talaria-push.fpanizza.workers.dev").trim().replace(/\/+$/, ""),
+      relayUrl: (process.env.GYR_PUSH_RELAY_URL ?? "https://gyr-push.fpanizza.workers.dev").trim().replace(/\/+$/, ""),
     },
     mcpConfigPath: join(dataDir, "mcp.json"),
   };
