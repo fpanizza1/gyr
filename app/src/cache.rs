@@ -511,10 +511,27 @@ mod tests {
         save(&f.0, &snapshot(&seeded(), &key(&c).unwrap()));
         let mut s = state(&f, c.clone());
         s.load_cache(true);
-        // `save_form` writes the config file: keep it in a scratch directory too.
+        // `save_form` writes the config file: keep it in a scratch directory on all platforms.
         let home = f.0.parent().unwrap().join("home");
-        // SAFETY: only this test reads the variable while it is set (config::path, on this thread).
-        unsafe { std::env::set_var("XDG_CONFIG_HOME", &home) };
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    if let Some(v) = &self.prev {
+                        std::env::set_var(self.key, v);
+                    } else {
+                        std::env::remove_var(self.key);
+                    }
+                }
+            }
+        }
+        let key_name = if cfg!(windows) { "APPDATA" } else { "XDG_CONFIG_HOME" };
+        let _guard = EnvGuard { key: key_name, prev: std::env::var_os(key_name) };
+        // SAFETY: only this test mutates the config dir variable while it is set.
+        unsafe { std::env::set_var(key_name, &home) };
 
         // The same settings saved again: the cache stays, and the list comes back from it.
         s.save_form();
@@ -535,6 +552,5 @@ mod tests {
         assert!(!f.0.exists());
         assert!(s.h.sessions.is_empty());
         s.h.net().stop();
-        unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
     }
 }

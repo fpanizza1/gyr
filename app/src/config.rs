@@ -27,12 +27,15 @@ pub struct Config {
     pub access_secret: String,
     /// `"light"`, `"dark"`, or empty to follow the system.
     pub theme: String,
-    /// Provider slugs hidden from the chat model selector (e.g. `"openrouter"`).
+    /// Provider slugs toggled off by default (e.g. `"openrouter"`). All models under a hidden
+    /// provider are hidden unless individually re-enabled in [`Self::shown_models`].
     pub hidden_providers: Vec<String>,
-    /// Models hidden from the chat model selector, keyed as `"<provider_slug>::<model_id>"`.
+    /// Models individually hidden under an enabled provider, keyed as `"<provider_slug>::<model_id>"`.
     /// Using `"::"` as separator avoids ambiguity with `'/'` inside aggregator model IDs
     /// (such as `"openrouter::anthropic/claude-3.5-sonnet"`).
     pub hidden_models: Vec<String>,
+    /// Models individually re-enabled under a hidden provider, keyed as `"<provider_slug>::<model_id>"`.
+    pub shown_models: Vec<String>,
 }
 
 impl Config {
@@ -41,24 +44,38 @@ impl Config {
         format!("{provider}::{model}")
     }
 
-    /// Whether `provider` (by slug) is shown in the chat model selector.
+    /// Whether `provider` (by slug) has any models enabled in the chat model selector.
     pub fn is_provider_visible(&self, provider: &str) -> bool {
-        !self.hidden_providers.iter().any(|p| p == provider)
+        if !self.hidden_providers.iter().any(|p| p == provider) {
+            return true;
+        }
+        let prefix = format!("{provider}::");
+        self.shown_models.iter().any(|k| k.starts_with(&prefix))
     }
 
-    /// Whether `model` under `provider` is individually hidden (ignoring its provider's toggle).
+    /// Whether `model` under `provider` is currently hidden from the chat model selector.
+    #[allow(dead_code)]
     pub fn is_model_hidden(&self, provider: &str, model: &str) -> bool {
-        let key = Self::model_key(provider, model);
-        self.hidden_models.iter().any(|k| k == &key)
+        !self.is_model_visible(provider, model)
     }
 
     /// Whether `model` under `provider` appears in the chat model selector.
     pub fn is_model_visible(&self, provider: &str, model: &str) -> bool {
-        self.is_provider_visible(provider) && !self.is_model_hidden(provider, model)
+        let key = Self::model_key(provider, model);
+        if self.hidden_providers.iter().any(|p| p == provider) {
+            self.shown_models.iter().any(|k| k == &key)
+        } else {
+            !self.hidden_models.iter().any(|k| k == &key)
+        }
     }
 
-    /// Shows or hides an entire provider in the chat model selector.
+    /// Shows or hides every model under `provider` in the chat model selector.
+    /// Turning a provider off hides all of its models (clearing any individual overrides);
+    /// individual models can then be turned back on one by one via [`Self::set_model_visible`].
     pub fn set_provider_visible(&mut self, provider: &str, visible: bool) {
+        let prefix = format!("{provider}::");
+        self.hidden_models.retain(|k| !k.starts_with(&prefix));
+        self.shown_models.retain(|k| !k.starts_with(&prefix));
         if visible {
             self.hidden_providers.retain(|p| p != provider);
         } else if !self.hidden_providers.iter().any(|p| p == provider) {
@@ -66,13 +83,26 @@ impl Config {
         }
     }
 
-    /// Shows or hides one model under `provider` in the chat model selector.
+    /// Shows or hides one model under `provider` in the chat model selector, even if its provider
+    /// was previously turned off.
     pub fn set_model_visible(&mut self, provider: &str, model: &str, visible: bool) {
         let key = Self::model_key(provider, model);
-        if visible {
+        if self.hidden_providers.iter().any(|p| p == provider) {
             self.hidden_models.retain(|k| k != &key);
-        } else if !self.hidden_models.iter().any(|k| k == &key) {
-            self.hidden_models.push(key);
+            if visible {
+                if !self.shown_models.iter().any(|k| k == &key) {
+                    self.shown_models.push(key);
+                }
+            } else {
+                self.shown_models.retain(|k| k != &key);
+            }
+        } else {
+            self.shown_models.retain(|k| k != &key);
+            if visible {
+                self.hidden_models.retain(|k| k != &key);
+            } else if !self.hidden_models.iter().any(|k| k == &key) {
+                self.hidden_models.push(key);
+            }
         }
     }
 
@@ -85,16 +115,16 @@ impl Config {
     pub fn show_all_models(&mut self) {
         self.hidden_providers.clear();
         self.hidden_models.clear();
+        self.shown_models.clear();
     }
 
-    /// Filters `providers` for the chat model selector, omitting hidden providers, hidden models,
+    /// Filters `providers` for the chat model selector, omitting hidden models
     /// and any provider left with no visible models.
     pub fn visible_providers(&self, providers: &[Provider]) -> Vec<Provider> {
         providers
             .iter()
-            .filter(|p| self.is_provider_visible(&p.slug))
             .filter_map(|p| {
-                let models: Vec<String> = p.models.iter().filter(|m| !self.is_model_hidden(&p.slug, m)).cloned().collect();
+                let models: Vec<String> = p.models.iter().filter(|m| self.is_model_visible(&p.slug, m)).cloned().collect();
                 (!models.is_empty()).then(|| Provider { slug: p.slug.clone(), name: p.name.clone(), models })
             })
             .collect()
@@ -252,12 +282,29 @@ mod tests {
         assert_eq!(filtered.len(), 2);
         assert_eq!(filtered[1].models, vec!["deepseek/deepseek-r1"]);
 
-        // Hide an entire provider: omitted completely.
+        // Hide an entire provider: every model under it turns off.
         cfg.set_provider_visible("anthropic", false);
+        assert!(!cfg.is_model_visible("anthropic", "claude-opus-5-5"));
+        assert!(!cfg.is_model_visible("anthropic", "claude-sonnet-5-5"));
+        assert!(!cfg.is_model_visible("anthropic", "claude-haiku-5-5"));
         let filtered = cfg.visible_providers(&providers);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].slug, "openrouter");
         assert_eq!(filtered[0].models, vec!["deepseek/deepseek-r1"]);
+
+        // Re-enable a single model under the disabled provider: only that model comes back.
+        cfg.set_model_visible("anthropic", "claude-sonnet-5-5", true);
+        assert!(cfg.is_provider_visible("anthropic"));
+        assert!(cfg.is_model_visible("anthropic", "claude-sonnet-5-5"));
+        assert!(!cfg.is_model_visible("anthropic", "claude-opus-5-5"));
+        let filtered = cfg.visible_providers(&providers);
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].slug, "anthropic");
+        assert_eq!(filtered[0].models, vec!["claude-sonnet-5-5"]);
+
+        // Turn the provider off again -> clears the individual re-enabled model too.
+        cfg.set_provider_visible("anthropic", false);
+        assert!(!cfg.is_model_visible("anthropic", "claude-sonnet-5-5"));
 
         // Hide the last remaining visible model: provider group disappears, result is empty.
         cfg.set_model_visible("openrouter", "deepseek/deepseek-r1", false);

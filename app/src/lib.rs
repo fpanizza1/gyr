@@ -3837,7 +3837,12 @@ fn models_section(s: &State, k: &Kit) -> El {
     let mut list = col().w_full().gap(10.0);
     for (idx, p) in m.providers.iter().enumerate() {
         let pname = if p.name.is_empty() { p.slug.clone() } else { p.name.clone() };
-        let prov_on = s.cfg.is_provider_visible(&p.slug);
+        let visible_in_prov = p.models.iter().filter(|model| s.cfg.is_model_visible(&p.slug, model)).count();
+        let prov_on = if p.models.is_empty() {
+            s.cfg.is_provider_visible(&p.slug)
+        } else {
+            visible_in_prov > 0
+        };
         let slug_toggle = p.slug.clone();
 
         let mut heading = row()
@@ -3854,6 +3859,13 @@ fn models_section(s: &State, k: &Kit) -> El {
             );
         if !p.slug.is_empty() && p.slug != pname {
             heading = heading.child(text(p.slug.clone()).font(k.ty.mono).color(c.text_faint).truncate().shrink());
+        }
+        if !p.models.is_empty() && visible_in_prov < p.models.len() {
+            heading = heading.child(
+                text(format!("{visible_in_prov}/{}", p.models.len()))
+                    .font(k.ty.small)
+                    .color(c.text_faint),
+            );
         }
 
         let prov_row = row()
@@ -3882,7 +3894,6 @@ fn models_section(s: &State, k: &Kit) -> El {
         if !p.models.is_empty() {
             let mut models_col = col().w_full().pl(16.0).gap(4.0);
             for model in &p.models {
-                let model_on = !s.cfg.is_model_hidden(&p.slug, model);
                 let effective_on = s.cfg.is_model_visible(&p.slug, model);
                 let (slug2, model2) = (p.slug.clone(), model.clone());
                 let mrow = row()
@@ -3899,11 +3910,11 @@ fn models_section(s: &State, k: &Kit) -> El {
                             .grow(1.0),
                     )
                     .child(
-                        Switch::new(model_on)
+                        Switch::new(effective_on)
                             .label(format!("Show {model}"))
                             .hide_label()
                             .on_toggle(move |s: &mut State| {
-                                s.cfg.set_model_visible(&slug2, &model2, !model_on);
+                                s.cfg.set_model_visible(&slug2, &model2, !effective_on);
                                 s.save_config();
                             })
                             .build(k)

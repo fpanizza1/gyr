@@ -1,10 +1,18 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 import {
   createProvider,
   type Api,
+  type Credential,
+  type CredentialInfo,
+  type CredentialStore,
   type Model,
   type MutableModels,
+  type OAuthCredential,
   type Provider,
 } from "@earendil-works/pi-ai";
+import { googleGenerativeAIApi } from "@earendil-works/pi-ai/api/google-generative-ai.lazy";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import type { ModelRef } from "@earendil-works/pi-durable";
@@ -90,12 +98,176 @@ function createLocalProvider(cfg: NonNullable<GyrConfig["localLlm"]>): Provider<
   });
 }
 
+function readClaudeCodeOAuth(): OAuthCredential | undefined {
+  const credPath = join(homedir(), ".claude", ".credentials.json");
+  if (!existsSync(credPath)) return undefined;
+  try {
+    const raw = JSON.parse(readFileSync(credPath, "utf8")) as {
+      claudeAiOauth?: { accessToken?: string; refreshToken?: string; expiresAt?: number };
+    };
+    const oauth = raw.claudeAiOauth;
+    if (!oauth?.accessToken || !oauth?.refreshToken) return undefined;
+    return {
+      type: "oauth",
+      access: oauth.accessToken,
+      refresh: oauth.refreshToken,
+      expires: typeof oauth.expiresAt === "number" ? oauth.expiresAt : 0,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * File-backed CredentialStore for `<dataDir>/credentials.json` that also adopts
+ * external Claude Code OAuth credentials (`~/.claude/.credentials.json`) when present,
+ * persisting refreshed tokens back to `<dataDir>/credentials.json`.
+ */
+class GyrCredentialStore implements CredentialStore {
+  readonly #filePath: string;
+  readonly #locks = new Map<string, Promise<unknown>>();
+
+  constructor(dataDir: string) {
+    this.#filePath = join(dataDir, "credentials.json");
+  }
+
+  #readAll(): Record<string, Credential> {
+    if (!existsSync(this.#filePath)) return {};
+    try {
+      const parsed = JSON.parse(readFileSync(this.#filePath, "utf8")) as Record<string, Credential>;
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  #writeAll(map: Record<string, Credential>): void {
+    mkdirSync(dirname(this.#filePath), { recursive: true });
+    const tmp = `${this.#filePath}.tmp`;
+    writeFileSync(tmp, JSON.stringify(map, null, 2), { encoding: "utf8", mode: 0o600 });
+    renameSync(tmp, this.#filePath);
+  }
+
+  #readEffective(providerId: string): Credential | undefined {
+    const stored = this.#readAll()[providerId];
+    if (providerId === "anthropic") {
+      const external = readClaudeCodeOAuth();
+      if (external) {
+        if (!stored) return external;
+        if (stored.type === "oauth" && external.expires > stored.expires) {
+          return external;
+        }
+      }
+    }
+    return stored;
+  }
+
+  async read(providerId: string): Promise<Credential | undefined> {
+    return this.#readEffective(providerId);
+  }
+
+  async list(): Promise<readonly CredentialInfo[]> {
+    const all = this.#readAll();
+    const out = new Map<string, CredentialInfo>();
+    for (const [providerId, cred] of Object.entries(all)) {
+      out.set(providerId, { providerId, type: cred.type });
+    }
+    if (!out.has("anthropic") && readClaudeCodeOAuth()) {
+      out.set("anthropic", { providerId: "anthropic", type: "oauth" });
+    }
+    return [...out.values()];
+  }
+
+  async modify(
+    providerId: string,
+    fn: (current: Credential | undefined) => Promise<Credential | undefined>,
+  ): Promise<Credential | undefined> {
+    const prev = this.#locks.get(providerId) ?? Promise.resolve();
+    const run = prev.catch(() => undefined).then(async () => {
+      const current = this.#readEffective(providerId);
+      const next = await fn(current);
+      if (next !== undefined) {
+        const all = this.#readAll();
+        all[providerId] = next;
+        this.#writeAll(all);
+        return next;
+      }
+      return current;
+    });
+    this.#locks.set(providerId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.#locks.get(providerId) === run) {
+        this.#locks.delete(providerId);
+      }
+    }
+  }
+
+  async delete(providerId: string): Promise<void> {
+    const prev = this.#locks.get(providerId) ?? Promise.resolve();
+    const run = prev.catch(() => undefined).then(() => {
+      const all = this.#readAll();
+      if (providerId in all) {
+        delete all[providerId];
+        this.#writeAll(all);
+      }
+    });
+    this.#locks.set(providerId, run);
+    await run;
+  }
+}
+
 export function buildModels(config: GyrConfig): MutableModels {
   const models = builtinModels({
     identity: {
       attribution: { name: "Gyr", url: "https://github.com/fpanizza1/gyr" },
     },
+    credentials: new GyrCredentialStore(config.dataDir),
   });
+
+  // Extend the built-in Google provider with GOOGLE_API_KEY fallback and extra preview models
+  // (e.g. gemini-helium or comma-separated GYR_EXTRA_GOOGLE_MODELS).
+  const existingGoogle = models.getProvider("google");
+  if (existingGoogle) {
+    const baseModels = [...existingGoogle.getModels()] as Model<"google-generative-ai">[];
+    const template =
+      baseModels.find((m) => m.id === "gemini-4-neon") ??
+      baseModels.find((m) => m.id === "gemini-2.5-pro") ??
+      baseModels[0];
+    const extraIds = [
+      "gemini-helium",
+      ...(process.env.GYR_EXTRA_GOOGLE_MODELS?.split(",")
+        .map((s) => s.trim())
+        .filter(Boolean) ?? []),
+    ];
+    for (const id of extraIds) {
+      if (template && !baseModels.some((m) => m.id === id)) {
+        baseModels.push({ ...template, id, name: id });
+      }
+    }
+    models.setProvider(
+      createProvider({
+        id: "google",
+        name: "Google",
+        baseUrl: existingGoogle.baseUrl ?? "https://generativelanguage.googleapis.com/v1beta",
+        auth: {
+          apiKey: {
+            name: "Gemini API key",
+            resolve: async ({ ctx }) => {
+              const gemini = await ctx.env("GEMINI_API_KEY");
+              if (gemini) return { auth: { apiKey: gemini }, source: "GEMINI_API_KEY" };
+              const google = await ctx.env("GOOGLE_API_KEY");
+              if (google) return { auth: { apiKey: google }, source: "GOOGLE_API_KEY" };
+              return undefined;
+            },
+          },
+        },
+        models: baseModels,
+        api: googleGenerativeAIApi(),
+      }),
+    );
+  }
 
   if (config.localLlm) {
     models.setProvider(createLocalProvider(config.localLlm));
@@ -121,7 +293,7 @@ export async function resolveDefaultModel(
     const provModels = available.filter((m) => m.provider === prov);
     if (provModels.length === 0) continue;
     const pick =
-      provModels.find((m) => /sonnet|gpt-5|gpt-4o|gemini-2\.5-pro|deepseek-chat|kimi|glm/i.test(m.id)) ??
+      provModels.find((m) => /gemini-helium|sonnet|gpt-5|gpt-4o|gemini-2\.5-pro|deepseek-chat|kimi|glm/i.test(m.id)) ??
       provModels[0];
     return { provider: pick.provider, modelId: pick.id };
   }

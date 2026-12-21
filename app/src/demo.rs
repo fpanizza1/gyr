@@ -1694,6 +1694,15 @@ mod tests {
         let ([x, y, w, h], _) = rt.presented("provider-toggle-deepseek").unwrap();
         tap(&mut rt, (x + w * 0.5, y + h * 0.5));
         assert!(!rt.state.cfg.is_provider_visible("deepseek"));
+        assert!(!rt.state.cfg.is_model_visible("deepseek", "deepseek-flash"));
+
+        let ([x, y, w, h], _) = rt.presented("model-toggle-deepseek-deepseek-flash").unwrap();
+        tap(&mut rt, (x + w * 0.5, y + h * 0.5));
+        assert!(rt.state.cfg.is_model_visible("deepseek", "deepseek-flash"));
+        let ([x, y, w, h], _) = rt.presented("provider-toggle-deepseek").unwrap();
+        tap(&mut rt, (x + w * 0.5, y + h * 0.5));
+        assert!(!rt.state.cfg.is_provider_visible("deepseek"));
+        assert!(!rt.state.cfg.is_model_visible("deepseek", "deepseek-flash"));
 
         let ([x, y, w, h], _) = rt.presented("model-toggle-anthropic-claude-haiku-5-5").unwrap();
         tap(&mut rt, (x + w * 0.5, y + h * 0.5));
