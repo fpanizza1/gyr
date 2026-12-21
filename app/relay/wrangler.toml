@@ -1,0 +1,19 @@
+# Talaria's push relay: Hermes servers POST encrypted pushes here, and the relay hands them to
+# Firebase Cloud Messaging with the one service-account key. Deploy: see relay/README.md.
+name = "talaria-push"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+# Per device token and per caller IP (Workers Rate Limiting; the counters are per Cloudflare location).
+[[ratelimits]]
+name = "PER_TOKEN"
+namespace_id = "7301"
+simple = { limit = 30, period = 60 }
+
+[[ratelimits]]
+name = "PER_IP"
+namespace_id = "7302"
+simple = { limit = 120, period = 60 }
+
+# Secret (wrangler secret put FCM_SERVICE_ACCOUNT): the Firebase service-account JSON key.

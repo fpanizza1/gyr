@@ -1,0 +1,31 @@
+{
+  "name": "gyr-server",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Gyr — fast, lightweight, crash-durable personal AI agent server",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "tsx src/index.ts",
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test --import tsx test/**/*.test.ts"
+  },
+  "dependencies": {
+    "@earendil-works/chord": "latest",
+    "@earendil-works/pi-ai": "latest",
+    "@earendil-works/pi-durable": "latest",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "croner": "^9.0.0",
+    "defuddle": "^0.6.0",
+    "linkedom": "^0.18.9",
+    "ws": "^8.18.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/ws": "^8.18.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0"
+  }
+}

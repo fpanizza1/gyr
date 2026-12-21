@@ -1,0 +1,111 @@
+# Gyr Wire Protocol (v1)
+
+Clean JSON-RPC 2.0 over WebSocket (`/api/ws`) + minimal HTTP endpoints for binary uploads/downloads and encrypted push registration. Designed specifically for **Gyr**'s durable tree-structured sessions and native Rune app (desktop + Android).
+
+## Authentication
+
+Every HTTP request and WebSocket upgrade authenticates via one of:
+- **Bearer / Token:** `Authorization: Bearer <token>`, `X-Gyr-Token: <token>`, or `?token=<token>` (WebSocket).
+- **Basic Auth (optional):** `Authorization: Basic ...` when `GYR_AUTH_USER` / `GYR_AUTH_PASS` are configured.
+
+Cloudflare Access headers (`CF-Access-Client-Id`, `CF-Access-Client-Secret`) pass through transparently when deployed behind Zero Trust.
+
+---
+
+## WebSocket: `GET /api/ws`
+
+Client → Server requests use standard JSON-RPC 2.0:
+```json
+{ "jsonrpc": "2.0", "id": 1, "method": "session.list", "params": {} }
+```
+
+Server → Client replies:
+```json
+{ "jsonrpc": "2.0", "id": 1, "result": { ... } }
+{ "jsonrpc": "2.0", "id": 1, "error": { "code": -32000, "message": "..." } }
+```
+
+Server → Client live events (notifications, no `id`):
+```json
+{ "jsonrpc": "2.0", "method": "event", "params": { "type": "turn.delta", "session_id": "...", "payload": { ... } } }
+```
+
+### Key Design Improvements over Hermes Protocol
+1. **Single permanent `session_id`:** No runtime-ID vs stored-ID mapping table.
+2. **Atomic tree operations:** `turn.submit` with `edit_entry_id`, `session.rewind`, and `session.fork` map directly to Pi Durable conversation branches—no fragile multi-call undo loops.
+3. **Resync on reconnect:** `session.get` returns the full committed transcript, active todos, subagents, pending approval/clarify prompts, and live running state in one call.
+4. **Fenced turns:** Every turn carries a monotonic `fence_token`; stopped or superseded turns can never emit stale deltas or commit late writes.
+
+---
+
+### RPC Methods
+
+#### Sessions
+- `session.list` `{ archived?: boolean, limit?: number }` → `{ sessions: SessionSummary[] }`
+- `session.create` `{ title?: string, provider?: string, model?: string }` → `{ session: SessionSummary }`
+- `session.get` `{ session_id: string }` → `{ session, items: TranscriptItem[], todos, subagents, pending_prompts, context, running }`
+- `session.update` `{ session_id: string, title?: string, archived?: boolean, provider?: string, model?: string }` → `{ session }`
+- `session.delete` `{ session_id: string }` → `{ ok: true }`
+- `session.search` `{ query: string, limit?: number }` → `{ matches: SearchMatch[] }`
+- `session.rewind` `{ session_id: string, entry_id: string }` → `{ ok: true, restored_text?: string }`
+- `session.fork` `{ session_id: string, entry_id: string, title?: string }` → `{ session: SessionSummary }`
+
+#### Turns & Live Control
+- `turn.submit` `{ session_id: string, text: string, attachments?: string[], edit_entry_id?: string }` → `{ turn_id: string, fence_token: number }`
+- `turn.steer` `{ session_id: string, text: string, subagent_id?: string }` → `{ ok: true }`
+- `turn.stop` `{ session_id: string, subagent_id?: string }` → `{ ok: true }`
+- `prompt.respond` `{ prompt_id: string, decision: string | Record<string, string> }` → `{ ok: true }`
+
+#### Models
+- `model.list` `{}` → `{ providers: ProviderInfo[], default: ModelRef, cheap: ModelRef }`
+
+#### Scheduled Jobs (Self-Wakeup)
+- `cron.list` `{}` → `{ jobs: CronJob[] }`
+- `cron.create` `{ name: string, schedule: string, prompt: string, check_cmd?: string, deliver_push?: boolean, model?: ModelRef }` → `{ job: CronJob }`
+- `cron.update` `{ id: string, enabled?: boolean, name?: string, schedule?: string, prompt?: string, check_cmd?: string, deliver_push?: boolean }` → `{ job: CronJob }`
+- `cron.run` `{ id: string }` → `{ session_id: string }`
+- `cron.delete` `{ id: string }` → `{ ok: true }`
+
+#### Skills & Memory
+- `skill.list` `{}` → `{ repo: string, skills: SkillMeta[] }`
+- `skill.toggle` `{ name: string, enabled: boolean }` → `{ repo: string, skills: SkillMeta[] }`
+- `skill.catalog` `{ query?: string, force?: boolean }` → `{ repo: string, skills: CatalogSkill[] }`
+- `skill.install` `{ identifier: string }` → `{ ok: true, skill: SkillMeta, skills: SkillMeta[] }`
+- `skill.uninstall` `{ name: string }` → `{ ok: boolean, skills: SkillMeta[] }`
+- `memory.search` `{ query: string, category?: string, limit?: number }` → `{ memories: MemoryItem[] }`
+- `memory.consolidate` `{}` → `{ ok: true, consolidated: number }`
+
+#### Heartbeat
+- `ping` `{}` → `{ pong: number }`
+
+---
+
+### Server Events (`method: "event"`)
+
+| Event `type` | Payload |
+| :--- | :--- |
+| `sessions.changed` | `{ session_id?: string, reason: string }` |
+| `turn.start` | `{ turn_id, fence_token, entry_id }` |
+| `turn.delta` | `{ turn_id, delta }` |
+| `turn.thinking` | `{ turn_id, delta }` |
+| `turn.done` | `{ turn_id, entry_id, text, usage, context }` |
+| `turn.error` | `{ turn_id, message }` |
+| `tool.start` | `{ turn_id, tool_call_id, name, context }` |
+| `tool.update` | `{ turn_id, tool_call_id, summary }` |
+| `tool.done` | `{ turn_id, tool_call_id, summary, error?: boolean }` |
+| `todo.updated` | `{ todos: TodoItem[] }` |
+| `subagent.updated` | `{ subagent: SubagentState }` |
+| `prompt.requested` | `{ prompt_id, kind: "approval" \| "clarify", data }` |
+| `prompt.resolved` | `{ prompt_id, outcome }` |
+| `cron.changed` | `{ job_id?: string }` |
+
+---
+
+## HTTP Endpoints
+
+- `GET /api/health` → `{ ok: true, name: "gyr", version, uptime_s }`
+- `POST /api/uploads` — Raw binary (`X-Filename`, `Content-Type`) or JSON base64 (`{ filename, mime?, content_base64 }`), max 25 MB → `{ id, name, mime, size, kind: "image" | "file", path }`
+- `GET /api/files?path=<encoded>` — Streams a file for inline `MEDIA:<path>` download (restricted to workspace/data/home allowed roots; sets RFC 5987 `Content-Disposition`)
+- `GET /api/files/:id` — Streams a previously uploaded or generated artifact by ID
+- `POST /api/push/register` (also aliased at `POST /api/plugins/talaria/register`) — `{ device, token, key, name }` (32-byte base64 AES-256-GCM key for zero-knowledge push via relay)
+- `DELETE /api/push/register/:device` — Removes a registered phone

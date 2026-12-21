@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Packaged by android/build.sh through Gradle (build.gradle.kts holds the package name, which must
+     match config::ANDROID_PACKAGE, the SDK levels and the version). Firebase's own entries are merged in. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- The backend's /api/ws socket and HTTP sign-in. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Notifications (asked at first launch on Android 13+): pushes from Gyr. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Updates from the app itself (src/update.rs): the system installer still asks to confirm. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
+    <!-- usesCleartextTraffic: backends are usually plain http:// / ws:// on a LAN or tailnet. -->
+    <application
+        android:label="Gyr"
+        android:icon="@mipmap/ic_launcher"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+        android:usesCleartextTraffic="true"
+        android:hasCode="true">
+        <activity
+            android:name="app.gyr.GyrActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustNothing"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden|navigation|density">
+            <meta-data
+                android:name="dev.rune.lib_name"
+                android:value="gyr" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- Pushes from Gyr: replies, approvals, questions and scheduled
+             tasks, even when the app isn't running. Nothing of Gyr's runs in the background. -->
+        <service
+            android:name="app.gyr.GyrPushService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+        <!-- After an update replaced the app (which ends it): a notification to open it again. -->
+        <receiver
+            android:name="app.gyr.GyrUpdatedReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_channel_id"
+            android:value="replies" />
+        <provider
+            android:name="dev.rune.RuneClipboardProvider"
+            android:authorities="app.gyr.rune.clipboard"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+    </application>
+</manifest>

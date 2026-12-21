@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Gyr
+GenericName=Gyr Agent client
+Comment=Native GPU client for the Gyr durable AI agent
+Exec=gyr
+Icon=gyr
+Terminal=false
+Categories=Network;Chat;
+Keywords=gyr;agent;chat;
+StartupWMClass=gyr

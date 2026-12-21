@@ -1,0 +1,2 @@
+// The executable's icon (Explorer, the taskbar, Alt+Tab): resource 1.
+1 ICON "icon.ico"

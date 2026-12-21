@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "skills": [
+    {
+      "name": "deep-research",
+      "description": "Structured multi-source web research with verification and concise cited synthesis.",
+      "category": "Research",
+      "tags": ["web", "research", "citations"],
+      "path": "skills/deep-research.md",
+      "featured": true
+    },
+    {
+      "name": "code-review",
+      "description": "Focused diff review checking bugs, regressions, security boundaries, and missing tests.",
+      "category": "Engineering",
+      "tags": ["git", "review", "code"],
+      "path": "skills/code-review.md",
+      "featured": true
+    }
+  ]
+}
