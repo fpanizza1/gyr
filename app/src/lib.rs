@@ -5589,20 +5589,51 @@ fn appearance_section(s: &State, k: &Kit) -> El {
 
     #[cfg(target_os = "android")]
     {
-        const ICONS: &[&str] = &["mint", "amber", "ice", "crimson", "titanium"];
-        let icon_picked = ICONS.iter().position(|c| *c == s.cfg.app_icon).unwrap_or(0);
-        section = section.child(
-            SegmentedControl::new(&["Mint", "Amber", "Ice", "Crimson", "Titanium"], Some(icon_picked))
-                .label("App icon")
-                .width(None)
-                .on_pick(|s: &mut State, i, _tx| {
-                    let color = ICONS[i.min(ICONS.len() - 1)];
-                    s.cfg.app_icon = color.to_owned();
+        const ICONS: [(&str, &[u8]); 5] = [
+            ("mint", include_bytes!("../assets/icon-previews/mint.rgba")),
+            ("amber", include_bytes!("../assets/icon-previews/amber.rgba")),
+            ("ice", include_bytes!("../assets/icon-previews/ice.rgba")),
+            ("crimson", include_bytes!("../assets/icon-previews/crimson.rgba")),
+            ("titanium", include_bytes!("../assets/icon-previews/titanium.rgba")),
+        ];
+        static PREVIEWS: std::sync::OnceLock<[rune::Pixels; 5]> = std::sync::OnceLock::new();
+        let previews = PREVIEWS.get_or_init(|| {
+            std::array::from_fn(|i| rune::Pixels::from_rgba(96, 96, ICONS[i].1.to_vec()))
+        });
+        let icon_picked = ICONS.iter().position(|(c, _)| *c == s.cfg.app_icon).unwrap_or(0);
+        let c = &k.c;
+        let mut picker = row().w_full().gap(8.0).items_center();
+        for (i, (color, _)) in ICONS.iter().enumerate() {
+            let selected = i == icon_picked;
+            let color_name = *color;
+            let border_color = if selected { c.accent } else { c.border_base };
+            let border_w = if selected { 2.0 } else { 1.0 };
+            let item = el()
+                .key(format!("app-icon-{color_name}"))
+                .padding(4.0)
+                .radius(14.0)
+                .border(border_w, border_color)
+                .cursor(rune::Cursor::Pointer)
+                .on_click(move |s: &mut State, _ev, _tx| {
+                    s.cfg.app_icon = color_name.to_owned();
                     config::save(&s.cfg);
-                    android::set_icon(color);
+                    android::set_icon(color_name);
                 })
-                .build(k)
-                .key("app-icon"),
+                .child(
+                    el()
+                        .size(44.0, 44.0)
+                        .radius(10.0)
+                        .pixels(&previews[i])
+                        .image_filter(rune::ImageFilter::Linear),
+                );
+            picker = picker.child(item);
+        }
+        section = section.child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(text("App icon").font(k.ty.small_medium).color(c.text_muted))
+                .child(picker),
         );
     }
 
