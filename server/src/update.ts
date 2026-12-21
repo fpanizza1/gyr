@@ -120,6 +120,10 @@ export async function checkServerUpdate(opts?: ServerUpdateOptions): Promise<Ser
   if (!Number.isFinite(behind) || behind <= 0) {
     return { current, release: null };
   }
+  const serverChanges = await git(["diff", "--name-only", `HEAD..${targetFull}`, "--", "server"], root);
+  if (!serverChanges.trim()) {
+    return { current, release: null };
+  }
 
   const target = await git(["rev-parse", "--short", targetFull], root);
   const subject = await git(["log", "-1", "--format=%s", targetFull], root).catch(() => "");

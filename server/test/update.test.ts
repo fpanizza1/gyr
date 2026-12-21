@@ -27,8 +27,10 @@ function initRepoPair(dir: string): { remote: string; local: string } {
   git(dir, "clone", remote, local);
   git(local, "checkout", "-b", "main");
   mkdirSync(join(local, "scripts"), { recursive: true });
+  mkdirSync(join(local, "server", "src"), { recursive: true });
   writeFileSync(join(local, "scripts", "update-server.sh"), "#!/usr/bin/env bash\n", "utf8");
-  writeFileSync(join(local, "APP"), "one\n", "utf8");
+  writeFileSync(join(local, "README.md"), "one\n", "utf8");
+  writeFileSync(join(local, "server", "src", "app.ts"), "one\n", "utf8");
   git(local, "add", ".");
   git(local, "commit", "-m", "initial");
   git(local, "push", "-u", "origin", "main");
@@ -43,27 +45,34 @@ describe("Server self-update detection", () => {
       const upToDate = await checkServerUpdate({ repoDir: local, platform: "linux", inService: true });
       assert.equal(upToDate.release, null);
 
-      // A second clone pushes two commits to the remote.
+      // Docs-only changes on the remote do not require a server update.
       const other = join(dir, "other");
       git(dir, "clone", remote, other);
-      writeFileSync(join(other, "APP"), "two\n", "utf8");
+      writeFileSync(join(other, "README.md"), "docs\n", "utf8");
+      git(other, "commit", "-am", "docs only");
+      git(other, "push");
+      const docsOnly = await checkServerUpdate({ repoDir: local, platform: "linux", inService: true });
+      assert.equal(docsOnly.release, null);
+
+      // Server commits on the remote do.
+      writeFileSync(join(other, "server", "src", "app.ts"), "two\n", "utf8");
       git(other, "commit", "-am", "second change");
-      writeFileSync(join(other, "APP"), "three\n", "utf8");
+      writeFileSync(join(other, "server", "src", "app.ts"), "three\n", "utf8");
       git(other, "commit", "-am", "third change");
       git(other, "push");
 
       const checked = await checkServerUpdate({ repoDir: local, platform: "linux", inService: true });
       assert.ok(checked.release);
-      assert.equal(checked.release.behind, 2);
+      assert.equal(checked.release.behind, 3);
       assert.equal(checked.release.branch, "main");
       assert.equal(checked.release.channel, "git");
       assert.equal(checked.release.can_apply, true);
       assert.equal(checked.release.command, "gyr-update");
-      assert.match(checked.release.message ?? "", /2 commits behind origin\/main: third change/);
+      assert.match(checked.release.message ?? "", /3 commits behind origin\/main: third change/);
       assert.notEqual(checked.release.current, checked.release.target);
 
       // Dirty tracked files make auto-apply unavailable but still report the release.
-      writeFileSync(join(local, "APP"), "local edit\n", "utf8");
+      writeFileSync(join(local, "server", "src", "app.ts"), "local edit\n", "utf8");
       const dirty = await checkServerUpdate({ repoDir: local, platform: "linux", inService: true });
       assert.ok(dirty.release);
       assert.equal(dirty.release.can_apply, false);
@@ -80,7 +89,7 @@ describe("Server self-update detection", () => {
       const { remote, local } = initRepoPair(dir);
       const other = join(dir, "other");
       git(dir, "clone", remote, other);
-      writeFileSync(join(other, "APP"), "next\n", "utf8");
+      writeFileSync(join(other, "server", "src", "app.ts"), "next\n", "utf8");
       git(other, "commit", "-am", "next change");
       git(other, "push");
 
