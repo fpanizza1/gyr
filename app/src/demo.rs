@@ -1729,6 +1729,49 @@ mod tests {
     }
 
     #[test]
+    fn codex_provider_opens_chatgpt_in_the_browser_and_can_cancel() {
+        let mut rt = phone();
+        rt.update(|s, _| {
+            s.open_settings();
+            s.h.models.loaded = true;
+            s.h.models.loading = false;
+            s.h.models.catalog = vec![crate::hermes::ProviderCatalogEntry {
+                id: "openai-codex".into(),
+                name: "OpenAI Codex".into(),
+                kind: "oauth".into(),
+                chatgpt_login: true,
+                ..Default::default()
+            }];
+            s.open_providers_page();
+        });
+        settle(&mut rt);
+        let add = at(&rt, "provider-add-openai-codex");
+        tap(&mut rt, add);
+        assert!(rt.presented("provider-form-key").is_none());
+        let login = at(&rt, "provider-chatgpt-openai-codex");
+        tap(&mut rt, login);
+        let frame = rt.state.h.sent.last().unwrap();
+        assert_eq!(frame["method"], "provider.login");
+        let id = frame["id"].as_u64().unwrap();
+        let url = "https://auth.openai.com/oauth/authorize?state=demo";
+        rt.update(|s, _| {
+            s.on_inbound(Inbound::Frame(json!({
+                "method": "provider.login.url", "params": {"provider":"openai-codex","url":url}
+            })));
+        });
+        settle(&mut rt);
+        let browser = at(&rt, "provider-login-browser");
+        tap(&mut rt, browser);
+        assert_eq!(rt.take_url_requests(), vec![url.to_owned()]);
+        let cancel = at(&rt, "provider-login-cancel");
+        tap(&mut rt, cancel);
+        assert!(rt.state.h.models.login.as_ref().unwrap().cancelling);
+        refuse(&mut rt, id, json!({"message":"ChatGPT sign-in cancelled."}));
+        assert!(rt.state.h.models.login.is_none());
+        assert!(rt.state.h.models.provider_error.is_none());
+    }
+
+    #[test]
     fn settings_model_visibility_controls_filter_picker_and_preserve_current_model() {
         let mut rt = desktop(demo);
         assert_eq!(rt.state.h.current_model(), Some(("deepseek".into(), "deepseek-flash".into())));
@@ -1848,6 +1891,7 @@ mod tests {
                 crate::hermes::ProviderCatalogEntry {
                     id: "deepseek".into(),
                     name: "DeepSeek".into(),
+                    chatgpt_login: false,
                     configured: true,
                     source: "Saved key".into(),
                     model_count: 2,
@@ -1859,6 +1903,7 @@ mod tests {
                     id: "openai".into(),
                     name: "OpenAI".into(),
                     configured: false,
+                    chatgpt_login: true,
                     source: String::new(),
                     model_count: 42,
                     kind: "api_key".into(),
@@ -1875,6 +1920,7 @@ mod tests {
         let ([x, y, w, h], _) = rt.presented("provider-add-openai").unwrap();
         tap(&mut rt, (x + w * 0.5, y + h * 0.5));
         assert_eq!(rt.state.editing_provider.as_deref(), Some("openai"));
+        assert!(rt.presented("provider-chatgpt-openai").is_some());
         rt.update(|s, _| s.provider_key = rune::TextEdit::new("sk-test-123"));
         settle(&mut rt);
         let sent_before = rt.state.h.sent.len();

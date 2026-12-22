@@ -100,6 +100,7 @@ pub(crate) struct State {
     /// Provider currently being added or edited in the Providers tab.
     pub(crate) editing_provider: Option<String>,
     pub(crate) provider_key: TextEdit,
+    provider_redirect: TextEdit,
     pub(crate) provider_url: TextEdit,
     pub(crate) provider_models: TextEdit,
     /// Provider whose Remove button asks for a second confirmation press.
@@ -928,7 +929,7 @@ impl State {
         self.provider_models = TextEdit::new("");
         if id == "local" {
             self.provider_url.focused = true;
-        } else {
+        } else if !self.h.models.catalog.iter().any(|p| p.id == id && p.chatgpt_login) {
             self.provider_key.focused = true;
         }
     }
@@ -945,6 +946,9 @@ impl State {
     pub(crate) fn on_inbound(&mut self, ev: net::Inbound) -> bool {
         let connected = matches!(ev, net::Inbound::Connected);
         let changed = self.h.on_inbound(ev);
+        if self.h.models.login.is_none() && !self.provider_redirect.text.is_empty() {
+            self.provider_redirect = TextEdit::new("");
+        }
         if connected {
             if self.h.hermes_update.busy() {
                 self.h.hermes_update = HermesUpdate::None;
@@ -5302,9 +5306,58 @@ fn models_tab_content(s: &State, k: &Kit, total_models: usize, visible_models: u
         .child(scroll_list)
 }
 
+fn provider_login_content(s: &State, k: &Kit, login: &hermes::ProviderLogin) -> El {
+    let c = &k.c;
+    let mut form = col().w_full().gap(12.0)
+        .child(text("Sign in with ChatGPT").font(k.ty.ui_medium).color(c.text_base));
+    if login.cancelling || login.submitted || login.url.is_none() {
+        let status = if login.cancelling { "Cancelling…" } else if login.submitted { "Finishing sign-in…" } else { "Preparing sign-in…" };
+        form = form.child(row().gap(8.0).center_y()
+            .child(rune_kit::Spinner::new().build(k))
+            .child(text(status).font(k.ty.small).color(c.text_muted)));
+    } else if let Some(url) = login.url.clone() {
+        let host = host_of(&s.cfg.url);
+        form = form
+            .child(text(format!("Approve access in your browser. Your ChatGPT plan will be connected to the Gyr server at {host}."))
+                .font(k.ty.small).color(c.text_muted).wrap())
+            .child(Button::new("Open browser")
+                .variant(ButtonVariant::Contrast)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    if tx.open_url(&url).is_err() {
+                        s.h.toast("Couldn't open the sign-in page", true);
+                    }
+                }).build(k).key("provider-login-browser"))
+            .child(text("If the browser can't reach localhost, copy the full address from the address bar and paste it here.")
+                .font(k.ty.small).color(c.text_muted).wrap())
+            .child(TextInput::new(&s.provider_redirect)
+                .label("Redirect URL (only if needed)")
+                .placeholder("http://localhost:1455/auth/callback…")
+                .secure().width(None)
+                .on_edit(|s: &mut State| &mut s.provider_redirect)
+                .build(k).key("provider-login-redirect"));
+        let mut submit = Button::new("Finish sign-in").variant(ButtonVariant::Neutral);
+        if !s.provider_redirect.text.trim().is_empty() {
+            submit = submit.on_press(|s: &mut State| {
+                s.h.submit_provider_login(&s.provider_redirect.text);
+                s.provider_redirect = TextEdit::new("");
+            });
+        }
+        form = form.child(submit.build(k).key("provider-login-submit"));
+    }
+    if !login.cancelling {
+        form = form.child(Button::new("Cancel").variant(ButtonVariant::Ghost)
+            .on_press(|s: &mut State| s.h.cancel_provider_login())
+            .build(k).key("provider-login-cancel"));
+    }
+    col().w_full().grow(1.0).shrink().min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(form)
+}
+
 fn providers_tab_content(s: &State, k: &Kit) -> El {
     let c = &k.c;
     let m = &s.h.models;
+    if let Some(login) = &m.login {
+        return provider_login_content(s, k, login);
+    }
 
     let search = TextInput::new(&s.provider_filter)
         .placeholder("Search providers (OpenAI, Anthropic, Google, Ollama…)")
@@ -5320,7 +5373,10 @@ fn providers_tab_content(s: &State, k: &Kit) -> El {
         if words.is_empty() {
             return true;
         }
-        let hay = format!("{} {} {}", p.name.to_lowercase(), p.id.to_lowercase(), p.kind.to_lowercase());
+        let mut hay = format!("{} {} {}", p.name.to_lowercase(), p.id.to_lowercase(), p.kind.to_lowercase());
+        if p.chatgpt_login {
+            hay.push_str(" chatgpt subscription");
+        }
         words.iter().all(|w| hay.contains(w))
     };
 
@@ -5375,6 +5431,8 @@ fn providers_tab_content(s: &State, k: &Kit) -> El {
                 }
             } else if p.kind == "local" {
                 "Ollama, vLLM, llama.cpp or any OpenAI-compatible server".to_owned()
+            } else if p.chatgpt_login {
+                if p.kind == "oauth" { "ChatGPT subscription".to_owned() } else { "ChatGPT subscription or API key".to_owned() }
             } else {
                 format!("{} models available", p.model_count)
             };
@@ -5478,6 +5536,24 @@ fn providers_tab_content(s: &State, k: &Kit) -> El {
                 let id_save = p.id.clone();
                 let is_local = p.kind == "local";
                 let mut form = col().w_full().gap(8.0).pt(4.0);
+                if p.chatgpt_login {
+                    let id = p.id.clone();
+                    if p.configured && p.kind == "api_key" {
+                        form = form.child(text("Changing sign-in method replaces the saved OpenAI credential for all chats on this server.")
+                            .font(k.ty.small).color(c.text_muted).wrap());
+                    }
+                    form = form.child(Button::new("Sign in with ChatGPT")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(move |s: &mut State| {
+                            s.provider_key = TextEdit::new("");
+                            s.provider_redirect = TextEdit::new("");
+                            s.h.provider_login(&id);
+                        })
+                        .build(k).key(format!("provider-chatgpt-{}", p.id)));
+                    if p.kind == "oauth" {
+                        return card.child(form).key(format!("provider-card-{}", p.id));
+                    }
+                }
                 if is_local {
                     form = form
                         .child(
@@ -5512,7 +5588,7 @@ fn providers_tab_content(s: &State, k: &Kit) -> El {
                     let id_sub = p.id.clone();
                     form = form.child(
                         TextInput::new(&s.provider_key)
-                            .label("API key")
+                            .label(if p.chatgpt_login { "Or use an API key" } else { "API key" })
                             .placeholder(format!("Paste your {pname} API key"))
                             .secure()
                             .width(None)
@@ -6257,6 +6333,7 @@ fn new_state(net: Net, cfg: Config) -> State {
         provider_filter: TextEdit::new(""),
         editing_provider: None,
         provider_key: TextEdit::new(""),
+        provider_redirect: TextEdit::new(""),
         provider_url: TextEdit::new("http://127.0.0.1:11434/v1"),
         provider_models: TextEdit::new(""),
         confirm_remove_provider: None,

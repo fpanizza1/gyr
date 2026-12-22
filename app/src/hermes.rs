@@ -60,10 +60,18 @@ pub struct ProviderCatalogEntry {
     pub configured: bool,
     pub source: String,
     pub model_count: usize,
-    /// `"api_key"` or `"local"`.
+    /// `"api_key"`, `"oauth"` or `"local"`.
     pub kind: String,
+    pub chatgpt_login: bool,
     pub base_url: String,
     pub external_available: bool,
+}
+
+#[derive(Default)]
+pub struct ProviderLogin {
+    pub url: Option<String>,
+    pub submitted: bool,
+    pub cancelling: bool,
 }
 
 /// The model picker's inventory (`model.list`).
@@ -74,6 +82,7 @@ pub struct Models {
     pub loaded: bool,
     pub loading: bool,
     pub saving_provider: Option<String>,
+    pub login: Option<ProviderLogin>,
     pub provider_error: Option<String>,
     /// Incremented after every successful `provider.set` or `provider.remove`.
     pub provider_seq: u64,
@@ -1990,6 +1999,31 @@ impl Hermes {
         self.call("model.list", json!({}), Pending::ModelList);
     }
 
+    pub fn provider_login(&mut self, provider: &str) {
+        if self.conn != Conn::Connected || self.models.saving_provider.is_some() {
+            return;
+        }
+        self.models.saving_provider = Some(provider.to_owned());
+        self.models.provider_error = None;
+        self.models.login = Some(ProviderLogin::default());
+        self.call("provider.login", json!({"provider": provider}), Pending::ProviderSet { id: provider.to_owned() });
+    }
+
+    pub fn submit_provider_login(&mut self, url: &str) {
+        let Some(login) = self.models.login.as_mut() else { return };
+        if login.submitted || login.cancelling || url.trim().is_empty() {
+            return;
+        }
+        login.submitted = true;
+        self.net.send(&json!({"jsonrpc":"2.0", "method":"provider.login.submit", "params":{"url":url.trim()}}));
+    }
+
+    pub fn cancel_provider_login(&mut self) {
+        let Some(login) = self.models.login.as_mut() else { return };
+        login.cancelling = true;
+        self.net.send(&json!({"jsonrpc":"2.0", "method":"provider.login.cancel"}));
+    }
+
     pub fn provider_set(&mut self, provider: &str, api_key: &str, base_url: &str, models: &str, adopt_external: bool) {
         if self.conn != Conn::Connected || self.models.saving_provider.is_some() {
             return;
@@ -2062,6 +2096,7 @@ impl Hermes {
                         source: str_of(p, "source"),
                         model_count: p.get("model_count").and_then(Value::as_u64).unwrap_or(0) as usize,
                         kind: non_empty(str_of(p, "kind")).unwrap_or_else(|| "api_key".into()),
+                        chatgpt_login: p.get("chatgpt_login").and_then(Value::as_bool).unwrap_or(false),
                         base_url: str_of(p, "base_url"),
                         external_available: p.get("external_available").and_then(Value::as_bool).unwrap_or(false),
                     })
@@ -2183,6 +2218,10 @@ impl Hermes {
                 }
             }
             Inbound::Disconnected { reason, retry_in } => {
+                self.models.saving_provider = None;
+                if self.models.login.take().is_some() {
+                    self.models.provider_error = Some("Connection lost during ChatGPT sign-in. Check the provider after reconnecting.".into());
+                }
                 self.conn = match retry_in {
                     Some(_) => Conn::Connecting { attempt: 0, last_error: Some(reason) },
                     None => Conn::Failed(reason),
@@ -2252,6 +2291,16 @@ impl Hermes {
     fn on_frame(&mut self, v: Value) {
         let method = v.get("method").and_then(Value::as_str);
         match (method, v.get("id")) {
+            (Some("provider.login.url"), None) => {
+                let params = &v["params"];
+                if let Some(login) = self.models.login.as_mut()
+                    && params["provider"].as_str() == self.models.saving_provider.as_deref()
+                    && let Some(url) = params["url"].as_str()
+                    && url.starts_with("https://auth.openai.com/")
+                {
+                    login.url = Some(url.to_owned());
+                }
+            }
             (Some("event"), _) => {
                 if let Some(p) = v.get("params") {
                     self.on_event(p);
@@ -2502,6 +2551,7 @@ impl Hermes {
                 self.apply_model_list(&r);
             }
             Pending::ProviderSet { id } => {
+                self.models.login = None;
                 self.models.saving_provider = None;
                 self.models.provider_error = None;
                 self.models.provider_seq += 1;
@@ -2794,7 +2844,8 @@ impl Hermes {
             }
             Pending::ProviderSet { .. } | Pending::ProviderRemove { .. } => {
                 self.models.saving_provider = None;
-                self.models.provider_error = Some(msg);
+                let cancelled = self.models.login.take().is_some_and(|login| login.cancelling);
+                self.models.provider_error = (!cancelled).then_some(msg);
             }
             Pending::Search(q) if q != self.search_want => {}
             Pending::Search(_) => {
@@ -3579,6 +3630,37 @@ mod tests {
             "method": "event",
             "params": {"type": kind, "session_id": sid, "payload": payload}
         })));
+    }
+
+    #[test]
+    fn chatgpt_sign_in_is_scoped_to_the_pending_provider() {
+        let mut h = Hermes::new(Net::start(|_| {}));
+        h.on_inbound(Inbound::Connected);
+        h.provider_login("openai-codex");
+        let request = h.sent.last().unwrap();
+        assert_eq!(request["method"], "provider.login");
+        let id = request["id"].as_u64().unwrap();
+        for (provider, url, accepted) in [
+            ("openai", "https://auth.openai.com/oauth/authorize", false),
+            ("openai-codex", "https://auth.openai.com.example.org/", false),
+            ("openai-codex", "https://auth.openai.com/oauth/authorize", true),
+        ] {
+            h.on_inbound(Inbound::Frame(json!({
+                "method": "provider.login.url", "params": {"provider":provider,"url":url}
+            })));
+            assert_eq!(h.models.login.as_ref().unwrap().url.is_some(), accepted);
+        }
+        reply(&mut h, id, json!({
+            "providers":[{"slug":"openai-codex","models":["demo"]}],
+            "catalog":[{"id":"openai-codex","kind":"oauth","configured":true,"chatgpt_login":true}]
+        }));
+        assert!(h.models.login.is_none() && h.models.saving_provider.is_none());
+        assert!(h.models.catalog[0].chatgpt_login);
+        assert_eq!(h.models.providers[0].models, ["demo"]);
+        h.provider_login("openai");
+        h.on_inbound(Inbound::Disconnected { reason: "offline".into(), retry_in: None });
+        assert!(h.models.login.is_none() && h.models.saving_provider.is_none());
+        assert!(h.models.provider_error.is_some());
     }
 
     #[test]

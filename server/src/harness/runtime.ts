@@ -921,14 +921,18 @@ export class GyrRuntime {
     return await listProviderCatalog(this.models, this.credentialStore);
   }
 
-  async setProvider(input: SetProviderInput): Promise<{
+  async setProvider(input: SetProviderInput) {
+    await configureProvider(this.models, this.credentialStore, input);
+    return this.providerUpdated();
+  }
+
+  async providerUpdated(): Promise<{
     ok: true;
     providers: ProviderListing[];
     catalog: ProviderCatalogEntry[];
     default: ModelRef | undefined;
     cheap: ModelRef | undefined;
   }> {
-    await configureProvider(this.models, this.credentialStore, input);
     this.#defaultModel = await resolveDefaultModel(this.models, this.#defaultModel ?? this.config.defaultModel).catch(
       () => this.#defaultModel,
     );

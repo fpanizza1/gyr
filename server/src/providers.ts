@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -24,6 +25,7 @@ import type { GyrConfig } from "./config.js";
 export const PREFERRED_PROVIDER_ORDER = [
   "anthropic",
   "openai",
+  "openai-codex",
   "google",
   "openrouter",
   "deepseek",
@@ -90,7 +92,8 @@ export interface ProviderCatalogEntry {
   configured: boolean;
   source?: string;
   model_count: number;
-  kind: "api_key" | "local";
+  kind: "api_key" | "oauth" | "local";
+  chatgpt_login?: boolean;
   base_url?: string;
   external_available?: boolean;
 }
@@ -105,6 +108,7 @@ export interface SetProviderInput {
 
 interface StoredCredentialsFile {
   version: 2;
+  deviceId?: string;
   credentials: Record<string, Credential>;
   disabledExternal: string[];
   local?: LocalProviderConfig;
@@ -231,6 +235,7 @@ export class GyrCredentialStore implements CredentialStore {
         return {
           version: 2,
           credentials: raw.credentials as Record<string, Credential>,
+          deviceId: typeof raw.deviceId === "string" ? raw.deviceId : undefined,
           disabledExternal: Array.isArray(raw.disabledExternal)
             ? raw.disabledExternal.filter((x): x is string => typeof x === "string")
             : [],
@@ -271,6 +276,16 @@ export class GyrCredentialStore implements CredentialStore {
       }
     }
     return stored;
+  }
+
+  /** One stable installation ID for ChatGPT, including after sign-out. */
+  getDeviceId(): string {
+    const file = this.#readFile();
+    if (!file.deviceId) {
+      file.deviceId = randomUUID();
+      this.#writeFile(file);
+    }
+    return file.deviceId;
   }
 
   getLocal(): LocalProviderConfig | undefined {
@@ -315,15 +330,18 @@ export class GyrCredentialStore implements CredentialStore {
   }
 
   async removeProvider(providerId: string): Promise<void> {
-    const file = this.#readFile();
-    delete file.credentials[providerId];
-    if (providerId === "local") {
-      delete file.local;
-    }
-    if (this.hasExternalAvailable(providerId) && !file.disabledExternal.includes(providerId)) {
-      file.disabledExternal.push(providerId);
-    }
-    this.#writeFile(file);
+    // A refresh already in progress must not restore credentials after removal.
+    await this.#withLock(providerId, () => {
+      const file = this.#readFile();
+      delete file.credentials[providerId];
+      if (providerId === "local") {
+        delete file.local;
+      }
+      if (this.hasExternalAvailable(providerId) && !file.disabledExternal.includes(providerId)) {
+        file.disabledExternal.push(providerId);
+      }
+      this.#writeFile(file);
+    });
 
     // Clear environment variables in memory and in <dataDir>/.env so the removal sticks.
     const envVars = PROVIDER_ENV_VARS[providerId] ?? [];
@@ -349,12 +367,24 @@ export class GyrCredentialStore implements CredentialStore {
     return [...out.values()];
   }
 
+  async #withLock<T>(providerId: string, action: () => T | Promise<T>): Promise<T> {
+    const prev = this.#locks.get(providerId) ?? Promise.resolve();
+    const run = prev.catch(() => undefined).then(action);
+    this.#locks.set(providerId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.#locks.get(providerId) === run) this.#locks.delete(providerId);
+    }
+  }
+
   async modify(
     providerId: string,
     fn: (current: Credential | undefined) => Promise<Credential | undefined>,
+    options?: { signal?: AbortSignal },
   ): Promise<Credential | undefined> {
-    const prev = this.#locks.get(providerId) ?? Promise.resolve();
-    const run = prev.catch(() => undefined).then(async () => {
+    return this.#withLock(providerId, async () => {
+      options?.signal?.throwIfAborted();
       const current = this.#readEffective(providerId);
       const next = await fn(current);
       if (next !== undefined) {
@@ -365,27 +395,16 @@ export class GyrCredentialStore implements CredentialStore {
       }
       return current;
     });
-    this.#locks.set(providerId, run);
-    try {
-      return await run;
-    } finally {
-      if (this.#locks.get(providerId) === run) {
-        this.#locks.delete(providerId);
-      }
-    }
   }
 
   async delete(providerId: string): Promise<void> {
-    const prev = this.#locks.get(providerId) ?? Promise.resolve();
-    const run = prev.catch(() => undefined).then(() => {
+    return this.#withLock(providerId, () => {
       const file = this.#readFile();
       if (providerId in file.credentials) {
         delete file.credentials[providerId];
         this.#writeFile(file);
       }
     });
-    this.#locks.set(providerId, run);
-    await run;
   }
 }
 
@@ -463,9 +482,8 @@ function friendlySource(source: string | undefined, providerId: string, store?: 
   if (!source) return undefined;
   const s = source.toLowerCase();
   if (providerId === "local") return "Local server";
-  if (s.includes("oauth") || (providerId === "anthropic" && store?.isExternalAdopted("anthropic"))) {
-    return "Claude Pro OAuth";
-  }
+  if (providerId === "anthropic" && (s.includes("oauth") || store?.isExternalAdopted("anthropic"))) return "Claude Pro OAuth";
+  if (s.includes("oauth")) return supportsChatGPTLogin(providerId) ? "ChatGPT subscription" : "OAuth";
   if (s.includes("stored")) return "Saved key";
   return "Environment";
 }
@@ -473,6 +491,10 @@ function friendlySource(source: string | undefined, providerId: string, store?: 
 function providerOrderIndex(slug: string): number {
   const idx = (PREFERRED_PROVIDER_ORDER as readonly string[]).indexOf(slug);
   return idx === -1 ? 999 : idx;
+}
+
+export function supportsChatGPTLogin(id: string): boolean {
+  return id === "openai" || id === "openai-codex";
 }
 
 /** List all supported providers (both configured and available to add) for the UI. */
@@ -485,9 +507,9 @@ export async function listProviderCatalog(
 
   for (const p of all) {
     if (p.id === "local") continue;
-    // Skip providers that have no API-key auth or zero models (e.g. OAuth-only or internal test providers).
+    const chatgptLogin = supportsChatGPTLogin(p.id) && Boolean(p.auth.oauth?.login);
     const modelCount = p.getModels().length;
-    if (modelCount === 0 || !p.auth.apiKey) continue;
+    if (modelCount === 0 || (!p.auth.apiKey && !chatgptLogin)) continue;
 
     const check = await models.checkAuth(p.id).catch(() => undefined);
     const configured = Boolean(check);
@@ -497,7 +519,8 @@ export async function listProviderCatalog(
       configured,
       source: configured ? friendlySource(check?.source, p.id, store) : undefined,
       model_count: modelCount,
-      kind: "api_key",
+      kind: p.auth.apiKey ? "api_key" : "oauth",
+      chatgpt_login: chatgptLogin || undefined,
       external_available: !configured && store?.hasExternalAvailable(p.id) ? true : undefined,
     });
   }
@@ -563,6 +586,9 @@ export async function configureProvider(
   const provider = models.getProvider(id);
   if (!provider) {
     throw new Error(`Unknown provider: ${id}`);
+  }
+  if (!provider.auth.apiKey) {
+    throw new Error(`${provider.name || id} requires sign-in`);
   }
 
   if (input.adopt_external && store.hasExternalAvailable(id)) {

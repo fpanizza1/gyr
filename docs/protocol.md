@@ -63,7 +63,11 @@ Server → Client live events (notifications, no `id`):
 - `server.update.apply` `{}` → `{ ok: true, message: string }` — starts an incremental git update/rebuild/restart in a separate user systemd unit; the server will briefly restart and clients reconnect.
 
 #### Models
-- `model.list` `{}` → `{ providers: ProviderInfo[], default: ModelRef, cheap: ModelRef }`
+- `model.list` `{}` → `{ providers: ProviderInfo[], catalog: ProviderCatalogEntry[], default: ModelRef, cheap: ModelRef }`
+- `provider.list` returns the catalog under `providers`. Entries with `chatgpt_login: true` support browser sign-in. Only offer a key field for `kind: "api_key"` or `"local"`.
+- `provider.login` `{ provider: "openai" | "openai-codex" }` stays pending while the requesting connection receives a private `provider.login.url` notification with `{ provider, url }`. Open the URL in the user's browser. Success returns the refreshed model list and `ok: true`.
+- If loopback cannot complete, send `provider.login.submit` with `{ url }` containing the full redirect. Send `provider.login.cancel` with `{}` to stop. Both can be notifications on the initiating socket. Disconnect or a five-minute timeout also ends sign-in. Keep sign-in URLs out of logs.
+- `provider.set` `{ provider, api_key?, base_url?, models?, adopt_external? }` and `provider.remove` `{ provider }` return the refreshed model list and `ok: true`.
 
 #### Scheduled Jobs (Self-Wakeup)
 - `cron.list` `{}` → `{ jobs: CronJob[] }`

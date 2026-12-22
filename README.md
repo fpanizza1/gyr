@@ -23,7 +23,7 @@ Fast, lightweight, crash-durable personal AI agent built on **Pi Durable** (`@ea
 cd server
 npm install
 cp .env.example .env
-# Edit .env with your API key(s) and GYR_AUTH_TOKEN
+# Set GYR_KEY in .env. Provider API keys are optional with ChatGPT sign-in.
 npm run dev
 ```
 
@@ -35,6 +35,14 @@ cargo run --release
 ```
 
 Connect to `http://127.0.0.1:9130` (or `http://homelab.lan:9130`) with your `GYR_AUTH_TOKEN` (or `GYR_AUTH_USER`/`GYR_AUTH_PASS`), or override via `GYR_URL` and `GYR_TOKEN`.
+
+### Use a ChatGPT subscription
+
+In **Settings → Models and providers**, select **Providers** (or **Add a provider** if none are configured) and search for **ChatGPT**. Choose **Add** or **Edit** on **OpenAI** for ChatGPT plan usage or **OpenAI Codex** for Codex models. Select **Sign in with ChatGPT → Open browser**, then approve access. Choose an available model in the chat picker. Eligibility and usage limits depend on your plan.
+
+Pi listens for the browser redirect on loopback port 1455 for up to five minutes. If your browser runs on another device and the last page cannot connect, paste the full redirect URL into Gyr's sign-in form and select **Finish sign-in**. Keep that URL private.
+
+Only connect a server you trust. Gyr stores and refreshes credentials in the server's `credentials.json`. All clients and background jobs using that provider share its allowance. Signing in under **OpenAI** replaces any saved OpenAI API key. **OpenAI Codex** has a separate credential. Use **Remove** to disconnect a provider.
 
 ### Updating a server checkout
 

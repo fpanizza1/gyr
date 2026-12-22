@@ -9,6 +9,7 @@ import { MAX_UPLOAD_BYTES, type GyrRuntime } from "../harness/runtime.js";
 import type { UpdateCronJobPatch } from "../scheduler/cron.js";
 import type { ProjectStatus, ServerEvent, TriggerType } from "../types.js";
 import { applyServerUpdate, checkServerUpdate } from "../update.js";
+import { ProviderLogin } from "./provider-login.js";
 
 const SERVER_VERSION = "0.0.3";
 const HEARTBEAT_INTERVAL_MS = 15_000;
@@ -110,6 +111,8 @@ export class GyrServer {
   readonly #server: Server;
   readonly #wss: WebSocketServer;
   readonly #clients = new Set<AliveWebSocket>();
+  // Both OpenAI browser flows share the same loopback callback port.
+  #login?: { owner: AliveWebSocket; flow: ProviderLogin };
   readonly #unsubEvents: () => void;
   #heartbeat?: NodeJS.Timeout;
 
@@ -149,6 +152,7 @@ export class GyrServer {
         void this.#handleWsMessage(ws, data.toString("utf8"));
       });
       ws.on("close", () => {
+        if (this.#login?.owner === ws) this.#login.flow.cancel();
         this.#clients.delete(ws);
       });
       ws.on("error", () => {
@@ -197,6 +201,7 @@ export class GyrServer {
   }
 
   async stop(): Promise<void> {
+    this.#login?.flow.cancel();
     this.#unsubEvents();
     if (this.#heartbeat) {
       clearInterval(this.#heartbeat);
@@ -499,7 +504,7 @@ export class GyrServer {
     }
 
     try {
-      const result = await this.#dispatchRpc(method, params);
+      const result = await this.#dispatchRpc(ws, method, params);
       if (id !== null && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
       }
@@ -512,7 +517,7 @@ export class GyrServer {
     }
   }
 
-  async #dispatchRpc(method: string, params: Record<string, unknown>): Promise<unknown> {
+  async #dispatchRpc(ws: AliveWebSocket, method: string, params: Record<string, unknown>): Promise<unknown> {
     const rt = this.#runtime;
 
     switch (method) {
@@ -624,8 +629,32 @@ export class GyrServer {
         return await rt.listModels();
       case "provider.list":
         return { providers: await rt.listProviders() };
+      case "provider.login": {
+        if (this.#login) throw new Error("Another ChatGPT sign-in is already in progress.");
+        const provider = requireString(params.provider, "provider");
+        const flow = new ProviderLogin(provider);
+        this.#login = { owner: ws, flow };
+        try {
+          await flow.run(rt.models, rt.credentialStore, (url) => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ jsonrpc: "2.0", method: "provider.login.url", params: { provider, url } }));
+            }
+          });
+          return await rt.providerUpdated();
+        } finally {
+          this.#login = undefined;
+        }
+      }
+      case "provider.login.cancel":
+      case "provider.login.submit": {
+        if (this.#login?.owner !== ws) throw new Error("No sign-in pending on this connection.");
+        if (method === "provider.login.cancel") this.#login.flow.cancel();
+        else this.#login.flow.submit(requireString(params.url, "url"));
+        return { ok: true };
+      }
       case "provider.set": {
         const provider = requireString(params.provider, "provider");
+        if (this.#login?.flow.provider === provider.trim()) throw new Error("Sign-in in progress.");
         const apiKey = asOptionalString(params.api_key);
         const baseUrl = asOptionalString(params.base_url);
         const modelsRaw = Array.isArray(params.models)
@@ -645,6 +674,7 @@ export class GyrServer {
       }
       case "provider.remove": {
         const provider = requireString(params.provider, "provider");
+        if (this.#login?.flow.provider === provider.trim()) throw new Error("Sign-in in progress.");
         return await rt.removeProvider(provider);
       }
 

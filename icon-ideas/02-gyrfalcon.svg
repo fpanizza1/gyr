@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256">
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="#F5F3EE"/>
+  <!-- swept-back head + neck -->
+  <path d="M52 180 L92 74 L150 92 L132 144 Z" fill="#111111"/>
+  <path d="M124 138 L176 156 L158 190 L112 194 L88 178 Z" fill="#111111"/>
+  <!-- beak -->
+  <path d="M138 94 L208 118 L156 142 Z" fill="#FF5A2A"/>
+  <!-- eye -->
+  <circle cx="127" cy="116" r="8.5" fill="#F5F3EE"/>
+  <circle cx="127" cy="116" r="3.8" fill="#111111"/>
+</svg>
