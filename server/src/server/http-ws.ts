@@ -1,7 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { createReadStream, existsSync, realpathSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, extname, isAbsolute, relative, resolve } from "node:path";
 import type { ModelRef } from "@earendil-works/pi-durable";
 import { WebSocket, WebSocketServer } from "ws";
@@ -428,7 +428,7 @@ export class GyrServer {
     }
 
     const realCandidate = realpathSync(candidate);
-    const allowedRoots = [cfg.workspaceDir, cfg.dataDir, cfg.uploadsDir, tmpdir()].map((r) => {
+    const allowedRoots = [cfg.workspaceDir, cfg.dataDir, cfg.uploadsDir, tmpdir(), homedir()].map((r) => {
       try {
         return realpathSync(r);
       } catch {
