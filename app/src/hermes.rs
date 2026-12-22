@@ -619,10 +619,6 @@ enum Pending {
     ProjectSessionCreate,
     ProjectSessionChange,
     SkillToggle { name: String },
-    SkillCatalog,
-    SkillSearch(String),
-    SkillInstall { ident: String, name: String },
-    SkillUninstall { ident: String, name: String },
     Upload(String),
     SubagentAct { what: &'static str },
     PushRegister,
@@ -738,54 +734,6 @@ pub struct Projects {
     pub busy: Vec<String>,
 }
 
-#[derive(Clone)]
-pub struct HubSkill {
-    pub name: String,
-    pub description: String,
-    pub source: String,
-    pub identifier: String,
-    pub trust: String,
-    pub category: String,
-    pub installed: bool,
-}
-
-pub struct MarketJob {
-    pub ident: String,
-    pub name: String,
-    pub install: bool,
-}
-
-#[derive(Default)]
-pub struct Market {
-    pub official: Vec<HubSkill>,
-    pub featured: Vec<HubSkill>,
-    pub installed: HashMap<String, String>,
-    pub loaded: bool,
-    pub loading: bool,
-    pub error: Option<String>,
-    pub query: String,
-    pub results: Vec<HubSkill>,
-    pub searching: bool,
-    want: String,
-    pub search_error: Option<String>,
-    pub timed_out: Vec<String>,
-    pub jobs: Vec<MarketJob>,
-}
-
-impl Market {
-    pub fn is_installed(&self, x: &HubSkill) -> bool {
-        x.installed || self.installed_name(x).is_some()
-    }
-
-    pub fn installed_name(&self, x: &HubSkill) -> Option<&str> {
-        self.installed.get(&x.identifier).map(String::as_str)
-    }
-
-    pub fn job(&self, ident: &str) -> Option<&MarketJob> {
-        self.jobs.iter().find(|j| j.ident == ident)
-    }
-}
-
 pub struct Hermes {
     net: Net,
     next_id: u64,
@@ -821,7 +769,6 @@ pub struct Hermes {
     pub cron: Cron,
     pub skills: Skills,
     pub projects: Projects,
-    pub market: Market,
     pub models: Models,
     pub draft_model: Option<(String, String)>,
     pub notices: Vec<(String, String, String)>,
@@ -957,7 +904,6 @@ impl Hermes {
             cron: Cron::default(),
             skills: Skills::default(),
             projects: Projects::default(),
-            market: Market::default(),
             models: Models::default(),
             draft_model: None,
             notices: Vec::new(),
@@ -2005,66 +1951,6 @@ impl Hermes {
         );
     }
 
-    /// Loads skills from the user-controlled Gyr skill repository (`GYR_SKILLS_REPO`).
-    pub fn market_refresh(&mut self) {
-        if self.conn != Conn::Connected || self.market.loading {
-            return;
-        }
-        self.market.loading = true;
-        self.market.error = None;
-        self.call("skill.catalog", json!({"force": true}), Pending::SkillCatalog);
-    }
-
-    pub fn market_search(&mut self, query: &str) {
-        let q = query.trim().to_owned();
-        self.market.query = q.clone();
-        self.market.want = q.clone();
-        self.market.search_error = None;
-        self.market.timed_out.clear();
-        if q.is_empty() {
-            self.market.results.clear();
-            self.market.searching = false;
-            return;
-        }
-        if self.conn != Conn::Connected {
-            return;
-        }
-        self.market.searching = true;
-        self.call("skill.catalog", json!({"query": q}), Pending::SkillSearch(q));
-    }
-
-    pub fn market_install(&mut self, x: &HubSkill) {
-        if self.conn != Conn::Connected || self.market.job(&x.identifier).is_some() {
-            return;
-        }
-        self.market.jobs.push(MarketJob {
-            ident: x.identifier.clone(),
-            name: x.name.clone(),
-            install: true,
-        });
-        self.call(
-            "skill.install",
-            json!({"identifier": x.identifier}),
-            Pending::SkillInstall { ident: x.identifier.clone(), name: x.name.clone() },
-        );
-    }
-
-    pub fn market_uninstall(&mut self, x: &HubSkill) {
-        if self.conn != Conn::Connected || self.market.job(&x.identifier).is_some() {
-            return;
-        }
-        self.market.jobs.push(MarketJob {
-            ident: x.identifier.clone(),
-            name: x.name.clone(),
-            install: false,
-        });
-        self.call(
-            "skill.uninstall",
-            json!({"name": x.name}),
-            Pending::SkillUninstall { ident: x.identifier.clone(), name: x.name.clone() },
-        );
-    }
-
     // ------------------------------------------------------------ ordering & models
 
     fn bump(&mut self, id: &str) {
@@ -2249,9 +2135,6 @@ impl Hermes {
                 self.cron.busy.clear();
                 self.skills.loading = false;
                 self.skills.busy.clear();
-                self.market.loading = false;
-                self.market.searching = false;
-                self.market.jobs.clear();
                 self.searching = false;
                 self.forking = false;
                 for chat in self.chats.values_mut() {
@@ -2742,77 +2625,6 @@ impl Hermes {
                     self.skills.list = list;
                 }
             }
-            Pending::SkillCatalog => {
-                self.market.loading = false;
-                self.market.loaded = true;
-                self.market.error = None;
-                let repo = non_empty(str_of(&r, "repo")).unwrap_or_else(|| "gyr-skills".into());
-                let raw = r.get("skills").and_then(Value::as_array).cloned().unwrap_or_default();
-                let mut official = Vec::new();
-                let mut featured = Vec::new();
-                let mut installed = HashMap::new();
-                for item in &raw {
-                    let Some(s) = hub_skill_from_gyr(item, &repo) else { continue };
-                    if s.installed {
-                        installed.insert(s.identifier.clone(), s.name.clone());
-                    }
-                    if item.get("featured").and_then(Value::as_bool).unwrap_or(false) {
-                        featured.push(s.clone());
-                    }
-                    official.push(s);
-                }
-                self.market.official = official;
-                self.market.featured = featured;
-                self.market.installed = installed;
-            }
-            Pending::SkillSearch(q) => {
-                if self.market.want != q {
-                    return;
-                }
-                self.market.searching = false;
-                self.market.search_error = None;
-                let repo = non_empty(str_of(&r, "repo")).unwrap_or_else(|| "gyr-skills".into());
-                self.market.results = r
-                    .get("skills")
-                    .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(|v| hub_skill_from_gyr(v, &repo)).collect())
-                    .unwrap_or_default();
-            }
-            Pending::SkillInstall { ident, name } => {
-                self.market.jobs.retain(|j| j.ident != ident);
-                self.market.installed.insert(ident.clone(), name.clone());
-                for list in [&mut self.market.official, &mut self.market.featured, &mut self.market.results] {
-                    for s in list.iter_mut() {
-                        if s.identifier == ident || s.name == name {
-                            s.installed = true;
-                        }
-                    }
-                }
-                if let Some(a) = r.get("skills").and_then(Value::as_array) {
-                    let mut list: Vec<Skill> = a.iter().filter_map(skill_from_gyr).collect();
-                    list.sort_by(|a, b| (a.category.is_empty(), &a.category, &a.name).cmp(&(b.category.is_empty(), &b.category, &b.name)));
-                    self.skills.list = list;
-                }
-                self.toast(format!("Installed {name}"), false);
-            }
-            Pending::SkillUninstall { ident, name } => {
-                self.market.jobs.retain(|j| j.ident != ident);
-                self.market.installed.remove(&ident);
-                self.market.installed.retain(|_, v| v != &name);
-                for list in [&mut self.market.official, &mut self.market.featured, &mut self.market.results] {
-                    for s in list.iter_mut() {
-                        if s.identifier == ident || s.name == name {
-                            s.installed = false;
-                        }
-                    }
-                }
-                if let Some(a) = r.get("skills").and_then(Value::as_array) {
-                    let mut list: Vec<Skill> = a.iter().filter_map(skill_from_gyr).collect();
-                    list.sort_by(|a, b| (a.category.is_empty(), &a.category, &a.name).cmp(&(b.category.is_empty(), &b.category, &b.name)));
-                    self.skills.list = list;
-                }
-                self.toast(format!("Uninstalled {name}"), false);
-            }
             Pending::Upload(chat) => {
                 let id = non_empty(str_of(&r, "id"));
                 match id {
@@ -3021,25 +2833,6 @@ impl Hermes {
             Pending::SkillToggle { name } => {
                 self.toast(format!("Couldn't toggle {name}: {msg}"), true);
                 self.skills_refresh();
-            }
-            Pending::SkillCatalog => {
-                self.market.loading = false;
-                self.market.loaded = true;
-                self.market.error = Some(msg);
-            }
-            Pending::SkillSearch(q) => {
-                if self.market.want == q {
-                    self.market.searching = false;
-                    self.market.search_error = Some(msg);
-                }
-            }
-            Pending::SkillInstall { ident, name } => {
-                self.market.jobs.retain(|j| j.ident != ident);
-                self.toast(format!("Couldn't install {name}: {msg}"), true);
-            }
-            Pending::SkillUninstall { ident, name } => {
-                self.market.jobs.retain(|j| j.ident != ident);
-                self.toast(format!("Couldn't uninstall {name}: {msg}"), true);
             }
             Pending::ServerUpdateCheck => {}
             Pending::ServerUpdateApply { release } => {
@@ -3704,20 +3497,6 @@ fn project_from_gyr(j: &Value) -> Option<Project> {
         session_ids,
         created_at: j.get("created_at").and_then(Value::as_i64).unwrap_or(0),
         updated_at: j.get("updated_at").and_then(Value::as_i64).unwrap_or(0),
-    })
-}
-
-fn hub_skill_from_gyr(j: &Value, repo: &str) -> Option<HubSkill> {
-    let name = j.get("name")?.as_str()?.to_owned();
-    let identifier = non_empty(str_of(j, "identifier")).unwrap_or_else(|| name.clone());
-    Some(HubSkill {
-        name,
-        description: str_of(j, "description"),
-        source: repo.to_owned(),
-        identifier,
-        trust: "trusted".into(),
-        category: non_empty(str_of(j, "category")).unwrap_or_else(|| "General".into()),
-        installed: j.get("installed").and_then(Value::as_bool).unwrap_or(false),
     })
 }
 
