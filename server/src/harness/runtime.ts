@@ -2178,7 +2178,9 @@ export class GyrRuntime {
               body: text,
               session: sessionId,
             })
-            .catch(() => {});
+            .catch((err) => {
+              console.warn("[push] reply push failed:", err instanceof Error ? err.message : String(err));
+            });
         }
       } else if (settled.status === "unanswered" && settled.reason !== "aborted") {
         const message = typeof settled.detail === "string" && settled.detail ? settled.detail : settled.reason;
