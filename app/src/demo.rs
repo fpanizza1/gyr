@@ -17,7 +17,6 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("rename", rename),
     ("cron", cron),
     ("skills", skills),
-    ("market", market),
     ("progress", progress),
     ("attach", attach),
     ("models", models),
@@ -574,41 +573,6 @@ fn attach(s: &mut State) {
         crate::hermes::Attachment::new("disk-report.txt", vec![b'x'; 34_000]),
     ];
     s.composer = rune::TextEdit::new("which of these disks should I replace first?");
-}
-
-/// The Gyr Skill Repo: featured skills and the catalog (one installed, one installing).
-fn market(s: &mut State) {
-    skills(s);
-    s.open_market();
-    let catalog_id = s.h.last_id(); // skill.catalog
-    let entry = |name: &str, desc: &str, ident: &str, cat: &str, installed: bool, featured: bool| {
-        json!({
-            "name": name,
-            "description": desc,
-            "identifier": ident,
-            "category": cat,
-            "installed": installed,
-            "featured": featured,
-        })
-    };
-    reply(
-        s,
-        catalog_id,
-        json!({
-            "repo": "fpanizza1/gyr-skills",
-            "skills": [
-                entry("1password", "Read secrets from 1Password vaults with the op CLI, without pasting them into chat.", "official/security/1password", "security", false, false),
-                entry("bitwarden", "Look up logins and notes in a Bitwarden vault.", "official/security/bitwarden", "security", false, false),
-                entry("email-inbox-triage", "Sort unread mail into act / read / archive and draft replies.", "official/email/email-inbox-triage", "email", true, false),
-                entry("home-assistant", "Control lights, scenes and sensors through Home Assistant.", "official/smart-home/home-assistant", "smart-home", false, true),
-                entry("youtube-digest", "Summarise a YouTube video or a whole channel's week of uploads.", "skills-sh/acme/youtube-digest", "research", false, true),
-                entry("lambda-labs", "Rent GPUs on Lambda Labs and run training jobs there.", "official/mlops/lambda-labs", "mlops", false, false),
-                entry("modal", "Run Python functions and batch jobs on Modal.", "official/mlops/modal", "mlops", false, false),
-            ],
-        }),
-    );
-    let x = s.h.market.official.iter().find(|x| x.name == "1password").unwrap().clone();
-    s.h.market_install(&x);
 }
 
 fn models(s: &mut State) {
@@ -1485,102 +1449,6 @@ mod tests {
             let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} on the running phone composer"));
             assert!((0.0..393.0).contains(&x), "{key} inside the screen horizontally (x={x})");
             assert!((0.0..873.0).contains(&y), "{key} inside the screen vertically (y={y})");
-        }
-    }
-
-    /// The skill repo scene on a phone or a desktop window.
-    fn market_rt(size: (f32, f32), touch: bool) -> Runtime<State> {
-        let net = crate::net::Net::start(|_| {});
-        let mut rt = Runtime::new(crate::new_state(net, crate::config::Config::default()), crate::view, size, Env::new(touch, if touch { 2.75 } else { 1.0 }));
-        rt.set_touch_controls(touch);
-        market(&mut rt.state);
-        settle(&mut rt);
-        rt
-    }
-
-    #[test]
-    fn market_shows_featured_and_the_catalog_by_category() {
-        for (size, touch) in [((393.0, 873.0), true), ((1200.0, 800.0), false)] {
-            let rt = market_rt(size, touch);
-            assert!(rt.state.page == crate::Page::Market);
-            for key in ["market-filter", "head/Featured", "mgroup/Security", "hub/official/security/bitwarden", "hub/skills-sh/acme/youtube-digest"] {
-                assert!(rt.find(key).is_some(), "{key} on screen at {size:?}");
-            }
-            let m = &rt.state.h.market;
-            let by = |n: &str| m.official.iter().find(|x| x.name == n).unwrap();
-            assert!(m.is_installed(by("email-inbox-triage")));
-            assert!(!m.is_installed(by("bitwarden")));
-        }
-    }
-
-    #[test]
-    fn market_install_completes_via_rpc() {
-        let mut rt = market_rt((1200.0, 800.0), false);
-        let ident = "official/security/1password";
-        assert!(rt.state.h.market.job(ident).is_some(), "the scene's install is running");
-        let install_id = rt.state.h.last_id(); // skill.install
-        answer(
-            &mut rt,
-            install_id,
-            json!({
-                "ok": true,
-                "skill": {"name": "1password", "description": "Read secrets from 1Password", "category": "security", "enabled": true},
-                "skills": [{"name": "1password", "description": "Read secrets from 1Password", "category": "security", "enabled": true}],
-            }),
-        );
-        assert!(rt.state.h.market.job(ident).is_none(), "done");
-        assert!(rt.state.h.market.installed.contains_key(ident), "marked installed");
-        assert!(rt.state.h.skills.list.iter().any(|s| s.name == "1password"), "skill list updated");
-        assert_eq!(rt.state.h.toast.as_ref().map(|t| t.text.as_str()), Some("Installed 1password"));
-
-        // Uninstalling uses skill.uninstall and clears installed state.
-        let x = rt.state.h.market.official.iter().find(|x| x.identifier == ident).unwrap().clone();
-        rt.update(|s, _| s.h.market_uninstall(&x));
-        let uninstall_id = rt.state.h.last_id();
-        assert_eq!(rt.state.h.sent.last().unwrap()["method"], "skill.uninstall");
-        answer(&mut rt, uninstall_id, json!({"ok": true, "skills": []}));
-        assert!(!rt.state.h.market.installed.contains_key(ident));
-        assert_eq!(rt.state.h.toast.as_ref().map(|t| t.text.as_str()), Some("Uninstalled 1password"));
-    }
-
-    #[test]
-    fn market_install_failure_shows_error_toast() {
-        let mut rt = market_rt((1200.0, 800.0), false);
-        let install_id = rt.state.h.last_id();
-        refuse(&mut rt, install_id, json!({"code": -32000, "message": "signature check failed"}));
-        assert!(rt.state.h.market.jobs.is_empty());
-        let t = rt.state.h.toast.as_ref().expect("error toast");
-        assert!(t.error && t.text.contains("Couldn't install 1password") && t.text.contains("signature check failed"));
-    }
-
-    #[test]
-    fn market_search_queries_skill_catalog_and_marks_installed() {
-        let mut rt = market_rt((1200.0, 800.0), false);
-        let from = rt.state.h.sent.len();
-        rt.update(|s, _| {
-            s.market_filter = rune::TextEdit::new("notion");
-            s.h.market_search("notion");
-        });
-        let sent = calls(&rt, from);
-        assert_eq!(sent[0].1, "skill.catalog");
-        assert_eq!(sent[0].2, json!({"query": "notion"}));
-        answer(
-            &mut rt,
-            sent[0].0,
-            json!({
-                "repo": "fpanizza1/gyr-skills",
-                "skills": [
-                    {"name": "notion-sync", "description": "Sync pages", "identifier": "notion-sync", "category": "productivity", "installed": true},
-                    {"name": "notion-db", "description": "Query databases", "identifier": "skills-sh/x/notion-db", "category": "productivity", "installed": false},
-                ],
-            }),
-        );
-        let m = &rt.state.h.market;
-        assert_eq!(m.results.len(), 2);
-        assert!(m.is_installed(&m.results[0]));
-        assert!(!m.is_installed(&m.results[1]));
-        for key in ["head/Community", "hub/notion-sync", "hub/skills-sh/x/notion-db"] {
-            assert!(rt.find(key).is_some(), "{key} on screen");
         }
     }
 

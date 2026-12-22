@@ -814,7 +814,7 @@ export class GyrServer {
         const projectId = requireString(params.project_id, "project_id");
         const existing = rt.projects.get(projectId);
         if (!existing) throw new RpcError(-32004, `Project not found: ${projectId}`);
-        const title = asOptionalString(params.title) ?? `${existing.name} chat`;
+        const title = asOptionalString(params.title);
         const session = await rt.createSession({ title });
         const project = rt.projects.addSession(projectId, session.id) ?? existing;
         return { session, project };

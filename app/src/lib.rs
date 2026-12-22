@@ -18,8 +18,9 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use rune::{AppSpec, Cx, El, InlineAlign, InlineBox, KeyEvent, PointerPress, ScrollSpec, TextEdit, Tx, col, el, memo, row, text};
+use rune::color::hex;
 use rune_kit::shell::{PaneState, RowStatus, Sidebar, SidebarRow, SplitView, Toolbar};
-use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, InlineBoxItem, InlineDecorations, Kit, Markdown, MenuItem, SegmentedControl, Switch, TextArea, TextInput, context_menu};
+use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, InlineBoxItem, InlineDecorations, Kit, Markdown, MenuItem, PaletteSeed, SegmentedControl, Switch, TextArea, TextInput, context_menu};
 
 use config::Config;
 use hermes::{Chat, Conn, Hermes, HermesUpdate, Item, channel_label};
@@ -31,9 +32,22 @@ static APP: std::sync::OnceLock<rune::AppHandle<State>> = std::sync::OnceLock::n
 
 /// Sidebar rows are virtualised, so every row (and channel header) shares one height: taller on
 /// a phone, for a finger and the larger type.
-const ROW: f32 = if cfg!(target_os = "android") { 60.0 } else { 46.0 };
+const ROW: f32 = if cfg!(target_os = "android") { 60.0 } else { 34.0 };
 /// The sidebar's single-line rows (New chat, Automations, the connection footer).
 const SHORT_ROW: f32 = if cfg!(target_os = "android") { 44.0 } else { 32.0 };
+/// The desktop icon rail beside the chat list.
+const RAIL_W: f32 = 48.0;
+
+/// Picks the saved accent color name, falling back to mint.
+pub(crate) fn accent_color(name: &str) -> (rune::Color, rune::Color) {
+    match name {
+        "amber" => (hex("#f59e0b").unwrap(), hex("#140e02").unwrap()),
+        "ice" => (hex("#38bdf8").unwrap(), hex("#061218").unwrap()),
+        "crimson" => (hex("#fb7185").unwrap(), hex("#1a060a").unwrap()),
+        "titanium" => (hex("#cbd5e1").unwrap(), hex("#111418").unwrap()),
+        _ => (hex("#34d399").unwrap(), hex("#0b1411").unwrap()),
+    }
+}
 
 /// A chat's last message time for the sidebar: "Today 14:32", "Yesterday 09:05", "Dec 3 18:20",
 /// or with the year when it isn't this one.
@@ -113,13 +127,6 @@ pub(crate) struct State {
     skill_status: SkillStatus,
     /// Skill groups folded shut, by title.
     skill_collapsed: HashSet<String>,
-    /// The Gyr Marketplace page's search field, which filters and which skills it shows.
-    market_filter: TextEdit,
-    market_status: MarketStatus,
-    /// Marketplace categories folded shut, by title.
-    market_collapsed: HashSet<String>,
-    /// The marketplace skill whose Uninstall asks to be pressed again (by identifier).
-    confirm_uninstall: Option<String>,
     /// Files picked (or dropped) to go with the next message.
     attachments: Vec<hermes::Attachment>,
     /// The task list above the composer shows every step (else the current one).
@@ -188,7 +195,7 @@ enum FileDownload {
 }
 
 /// A short-lived note floating over the chat, where it shows on a phone too (the sidebar's
-/// banner is off screen there): a fork's outcome, or a marketplace install's.
+/// banner is off screen there): a fork's outcome or another short confirmation.
 struct Popup {
     id: u64,
     title: String,
@@ -216,7 +223,6 @@ pub(crate) enum Page {
     Cron,
     Projects,
     Skills,
-    Market,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -1132,15 +1138,6 @@ impl State {
         self.h.skills_refresh();
     }
 
-    pub(crate) fn open_market(&mut self) {
-        self.page = Page::Market;
-        self.list_open = false;
-        self.confirm_uninstall = None;
-        if !self.h.market.loaded {
-            self.h.market_refresh();
-        }
-    }
-
     pub(crate) fn open_settings(&mut self) {
         self.form = Form::from(&self.cfg);
         self.page = Page::Settings;
@@ -1261,7 +1258,10 @@ fn entry_key(s: &State, e: &Entry) -> String {
 }
 
 fn chat_sidebar_row(s: &State, r: &hermes::SessionRow, indented: bool, k: &Kit, dark: bool) -> El {
-    let subtitle = when(s.h.last_activity(r));
+    let mut subtitle = when(s.h.last_activity(r));
+    if let Some(proj) = s.h.projects.list.iter().find(|p| p.session_ids.iter().any(|sid| sid == &r.id)) {
+        subtitle = format!("{} · {}", proj.name, subtitle);
+    }
     let selected = s.h.selected.as_deref() == Some(r.id.as_str()) && s.page == Page::Chat;
     // 0: none, 1: needs attention, 2: busy, 3: unread.
     let status = s.h.chats.get(&r.id).map_or(0u8, |c| {
@@ -1372,6 +1372,58 @@ fn entry_row(s: &State, e: &Entry, k: &Kit, dark: bool) -> El {
     }
 }
 
+fn rail_row(icon: &'static rune::Icon, label: &str, selected: bool, key: &str, on_press: fn(&mut State), k: &Kit) -> El {
+    let c = &k.c;
+    let mut b = IconButton::new(icon)
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .label(label)
+        .help(label)
+        .size_px(RAIL_W - 12.0, 32.0)
+        .on_press(move |s: &mut State| on_press(s));
+    if selected {
+        b = b.pressed(true);
+    }
+    let accent = c.icon_accent;
+    b.skin_with(move |mut skin| {
+        if selected {
+            skin.ink = accent;
+            skin.icon = accent;
+        }
+        skin
+    })
+    .build(k)
+    .key(key.to_owned())
+}
+
+fn desktop_rail(s: &State, k: &Kit) -> El {
+    let c = &k.c;
+    let mut r = col()
+        .key("rail")
+        .w(RAIL_W)
+        .h_full()
+        .fill(c.bg_deep)
+        .border(1.0, c.border_base)
+        .items_center()
+        .gap(4.0)
+        .pt(10.0)
+        .pb(10.0);
+    r = r
+        .child(rail_row(&CHAT_ICON, "Chats", s.page == Page::Chat, "rail-chats", |s| s.open(None), k))
+        .child(rail_row(&CLOCK, "Automations", s.page == Page::Cron, "rail-cron", |s| s.open_cron(), k))
+        .child(rail_row(&FOLDER, "Projects", s.page == Page::Projects, "rail-projects", |s| s.open_projects(), k))
+        .child(rail_row(&SPARK, "Skills", s.page == Page::Skills, "rail-skills", |s| s.open_skills(), k))
+        .child(el().grow(1.0))
+        .child(rail_row(&GEAR, "Settings", s.page == Page::Settings, "rail-settings", |s| s.open_settings(), k));
+    r
+}
+
+static CHAT_ICON: rune::Icon = rune::Icon {
+    name: "gyr-chat",
+    view: 16.0,
+    body: r#"<path d="M2.5 4.2C2.5 3.4 3.1 2.8 3.9 2.8H12.1C12.9 2.8 13.5 3.4 13.5 4.2V9.8C13.5 10.6 12.9 11.2 12.1 11.2H6.4L3.7 13.2V11.2H3.9C3.1 11.2 2.5 10.6 2.5 9.8Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/>"#,
+};
+
 fn sidebar(s: &State, k: &Kit, dark: bool) -> El {
     let c = &k.c;
     let new_chat = SidebarRow::new("New chat")
@@ -1391,7 +1443,7 @@ fn sidebar(s: &State, k: &Kit, dark: bool) -> El {
         .build(k)
         .key("scheduled");
     let projects = SidebarRow::new("Projects")
-        .icon(&SPARK)
+        .icon(&FOLDER)
         .height(SHORT_ROW)
         .selected(s.page == Page::Projects)
         .on_select(|s: &mut State, _| s.open_projects())
@@ -1404,13 +1456,6 @@ fn sidebar(s: &State, k: &Kit, dark: bool) -> El {
         .on_select(|s: &mut State, _| s.open_skills())
         .build(k)
         .key("skills");
-    let market = SidebarRow::new("Skill Repo")
-        .icon(&BAG)
-        .height(SHORT_ROW)
-        .selected(s.page == Page::Market)
-        .on_select(|s: &mut State, _| s.open_market())
-        .build(k)
-        .key("market");
     let filter = TextInput::new(&s.filter)
         .placeholder("Search chats")
         .width(None)
@@ -1446,12 +1491,11 @@ fn sidebar(s: &State, k: &Kit, dark: bool) -> El {
         .label("Chats")
         .header_gap(6.0)
         .header(new_chat)
-        .header(scheduled)
-        .header(projects)
-        .header(skills)
-        .header(market)
         .header(filter)
         .row_height(ROW);
+    if cfg!(target_os = "android") {
+        sb = sb.header(scheduled).header(projects).header(skills);
+    }
     if let Some(t) = &s.h.toast {
         sb = sb.footer(toast(t, k));
     }
@@ -1461,7 +1505,9 @@ fn sidebar(s: &State, k: &Kit, dark: bool) -> El {
     if let Some(u) = hermes_update_card(s, k) {
         sb = sb.footer(u);
     }
-    sb = sb.footer(footer);
+    if cfg!(target_os = "android") {
+        sb = sb.footer(footer);
+    }
     if list.is_empty() {
         let note = match (&s.h.conn, s.h.listed_once) {
             (Conn::Connected, true) if s.h.searching => "Searching…",
@@ -1510,12 +1556,6 @@ static GEAR: rune::Icon = rune::Icon {
     name: "gyr-gear",
     view: 16.0,
     body: r#"<circle cx="8" cy="8" r="2" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M6.9 2.5H9.1L9.5 4.1L10.8 4.8L12.4 4.3L13.5 6.2L12.3 7.3V8.7L13.5 9.8L12.4 11.7L10.8 11.2L9.5 11.9L9.1 13.5H6.9L6.5 11.9L5.2 11.2L3.6 11.7L2.5 9.8L3.7 8.7V7.3L2.5 6.2L3.6 4.3L5.2 4.8L6.5 4.1Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/>"#,
-};
-
-static BAG: rune::Icon = rune::Icon {
-    name: "gyr-bag",
-    view: 16.0,
-    body: r#"<path d="M3.5 5.5H12.5L11.8 13.5H4.2Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/><path d="M6 7V4.5A2 2 0 0 1 10 4.5V7" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" fill="none"/>"#,
 };
 
 static CLIP: rune::Icon = rune::Icon {
@@ -4103,9 +4143,23 @@ fn projects_page(s: &State, k: &Kit) -> El {
                 );
             card = card.child(status_bar);
 
+            let mut project_block = col().w_full().gap(6.0);
+            project_block = project_block.child(card);
+
             if !p.session_ids.is_empty() {
-                let mut convs = col().w_full().gap(4.0).pt(4.0);
-                convs = convs.child(text("Conversations").font(k.ty.small).color(c.text_faint));
+                let mut convs_panel = col()
+                    .w_full()
+                    .gap(6.0)
+                    .px(14.0)
+                    .py(12.0)
+                    .fill(c.layer_01)
+                    .border(1.0, c.border_muted)
+                    .clip_rounded(10.0);
+                convs_panel = convs_panel.child(
+                    text(format!("Conversations ({})", p.session_ids.len()))
+                        .font(k.ty.small_medium)
+                        .color(c.text_faint),
+                );
                 for sid in &p.session_ids {
                     let sid_open = sid.clone();
                     let sid_rm = sid.clone();
@@ -4123,21 +4177,25 @@ fn projects_page(s: &State, k: &Kit) -> El {
                             }
                         })
                         .unwrap_or_else(|| sid.clone());
-                    convs = convs.child(
+                    let open_row = row()
+                        .grow(1.0)
+                        .items_center()
+                        .px(8.0)
+                        .py(6.0)
+                        .radius(6.0)
+                        .hover_fill(c.hover)
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(move |s: &mut State| {
+                            s.h.select(Some(sid_open.clone()));
+                            s.page = Page::Chat;
+                        })
+                        .child(text(title).font(k.ty.ui_medium).color(c.text_muted).wrap());
+                    convs_panel = convs_panel.child(
                         row()
                             .w_full()
                             .items_center()
                             .gap(6.0)
-                            .child(
-                                Button::new(title)
-                                    .variant(ButtonVariant::Ghost)
-                                    .control_size(ControlSize::Small)
-                                    .on_press(move |s: &mut State| {
-                                        s.h.select(Some(sid_open.clone()));
-                                        s.page = Page::Chat;
-                                    })
-                                    .build(k),
-                            )
+                            .child(open_row)
                             .child(
                                 Button::new("Remove")
                                     .variant(ButtonVariant::Ghost)
@@ -4149,10 +4207,10 @@ fn projects_page(s: &State, k: &Kit) -> El {
                             ),
                     );
                 }
-                card = card.child(convs);
+                project_block = project_block.child(convs_panel);
             }
 
-            body = body.child(card.key(format!("project-{}", p.id)));
+            body = body.child(project_block.key(format!("project-{}", p.id)));
         }
     }
 
@@ -4384,294 +4442,6 @@ fn skill_card(s: &State, x: &hermes::Skill, k: &Kit) -> El {
     }
     if x.usage > 0 {
         meta.push(if x.usage == 1 { "Used once".to_owned() } else { format!("Used {} times", x.usage) });
-    }
-    if !meta.is_empty() {
-        card = card.child(text(meta.join("  ·  ")).font(k.ty.small).color(c.text_faint).truncate());
-    }
-    card
-}
-
-// ------------------------------------------------------------------------------------ marketplace
-
-/// Which skills the Hermes Marketplace page shows.
-#[derive(Clone, Copy, PartialEq, Default)]
-pub(crate) enum MarketStatus {
-    #[default]
-    All,
-    Available,
-    Installed,
-}
-
-/// A hub source id as the backend labels it.
-fn market_source(id: &str) -> String {
-    match id {
-        "official" => "Official".into(),
-        "hermes-index" => "Gyr Index".into(),
-        "skills-sh" => "skills.sh".into(),
-        "well-known" => "Well-Known".into(),
-        "github" => "GitHub".into(),
-        "clawhub" => "ClawHub".into(),
-        "lobehub" => "LobeHub".into(),
-        "browse-sh" => "browse.sh".into(),
-        "" => String::new(),
-        other => skill_category(other),
-    }
-}
-
-/// How well a marketplace skill matches the search (`None`: not at all), as [`skill_score`].
-fn market_score(x: &hermes::HubSkill, words: &[String]) -> Option<u32> {
-    let (name, cat, desc) = (x.name.to_lowercase(), x.category.to_lowercase(), x.description.to_lowercase());
-    let mut score = 0;
-    for w in words {
-        score += if name.starts_with(w.as_str()) {
-            8
-        } else if name.contains(w.as_str()) {
-            6
-        } else if cat.contains(w.as_str()) {
-            3
-        } else if desc.contains(w.as_str()) {
-            1
-        } else {
-            return None;
-        };
-    }
-    Some(score)
-}
-
-/// Whether a marketplace skill is on the backend: installed from the hub, or a skill of that
-/// name is there already (skills install by name, so it can't be added beside it).
-fn market_installed(s: &State, x: &hermes::HubSkill) -> bool {
-    s.h.market.is_installed(x) || s.h.skills.list.iter().any(|y| y.name == x.name)
-}
-
-fn market_page(s: &State, k: &Kit) -> El {
-    let c = &k.c;
-    let m = &s.h.market;
-    let side = if s.narrow.get() { 12.0 } else { 24.0 };
-    let mut body = col().w_full().max_w(980.0).gap(12.0).px(side).py(20.0);
-
-    let blurb = if m.official.is_empty() {
-        "Skills to add to Gyr: the official catalog and community skills from the Skills Hub.".to_owned()
-    } else {
-        format!(
-            "{} skills in the official catalog; search to find community ones too. Gyr checks each skill before it installs, and offers it in new chats.",
-            m.official.len()
-        )
-    };
-    body = body.child(
-        row()
-            .w_full()
-            .center_y()
-            .gap(8.0)
-            .child(text(blurb).font(k.ty.small).color(c.text_muted).grow(1.0).shrink().wrap())
-            .child(Button::new("Refresh").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(|s: &mut State| {
-                s.h.market_refresh();
-                let q = s.market_filter.text.clone();
-                s.h.market_search(&q);
-            }).build(k))
-            .key("market-head"),
-    );
-    body = body.child(
-        TextInput::new(&s.market_filter)
-            .placeholder("Search skill repo")
-            .width(None)
-            .leading_icon(&rune_kit::glyphs::SEARCH)
-            .clear_button()
-            .on_edit(|s: &mut State| &mut s.market_filter)
-            .on_change(|s: &mut State, _| {
-                let q = s.market_filter.text.clone();
-                s.h.market_search(&q);
-            })
-            .build(k)
-            .key("market-filter"),
-    );
-    let status = SegmentedControl::new(&["All", "Not installed", "Installed"], Some(s.market_status as usize))
-        .label("Show")
-        .on_pick(|s: &mut State, i, _| s.market_status = [MarketStatus::All, MarketStatus::Available, MarketStatus::Installed][i.min(2)])
-        .build(k);
-    body = body.child(row().gap(6.0).center_y().child(text("Show").font(k.ty.small).color(c.text_faint)).child(status).key("market-controls"));
-    if let Some(e) = &m.error {
-        body = body.child(text(e.clone()).font(k.ty.small).color(c.danger.fg).wrap().selectable(true).key("market-error"));
-    }
-    if !m.loaded {
-        body = body.child(row().w_full().center().py(40.0).child(rune_kit::Spinner::new().build(k)).key("market-loading"));
-    }
-
-    let keep = |x: &hermes::HubSkill| match s.market_status {
-        MarketStatus::All => true,
-        MarketStatus::Available => !market_installed(s, x),
-        MarketStatus::Installed => market_installed(s, x),
-    };
-    let grid = |key: String, skills: &[&hermes::HubSkill], show_category: bool| {
-        let mut g = col().w_full().auto_fill_columns(260.0).gap(10.0);
-        for x in skills {
-            g = g.child(market_card(s, x, show_category, k).key(format!("hub/{}", x.identifier)));
-        }
-        g.key(key)
-    };
-    let heading = |title: &str, note: String| {
-        row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .pt(8.0)
-            .child(text(title.to_owned()).font(k.ty.ui_medium).color(c.text_base).shrink().truncate())
-            .child(text(note).font(k.ty.small).color(c.text_faint))
-            .key(format!("head/{title}"))
-    };
-
-    let words: Vec<String> = s.market_filter.text.to_lowercase().split_whitespace().map(str::to_owned).collect();
-    let searching = s.market_filter.text.trim().chars().count() >= 2;
-    if searching {
-        // The official catalog's matches, best first, then the hub's other sources.
-        let mut official: Vec<(u32, &hermes::HubSkill)> = m.official.iter().filter(|x| keep(x)).filter_map(|x| market_score(x, &words).map(|sc| (sc, x))).collect();
-        official.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-        let official: Vec<&hermes::HubSkill> = official.into_iter().map(|(_, x)| x).collect();
-        if !official.is_empty() {
-            body = body.child(heading("Official catalog", format!("{}", official.len())));
-            body = body.child(grid("grid/official".into(), &official, true));
-        }
-        let community: Vec<&hermes::HubSkill> =
-            m.results.iter().filter(|x| !m.official.iter().any(|o| o.identifier == x.identifier)).filter(|x| keep(x)).collect();
-        let note = if m.searching { "Searching…".to_owned() } else { format!("{}", community.len()) };
-        body = body.child(heading("Community", note));
-        if let Some(e) = &m.search_error {
-            body = body.child(text(format!("Search failed: {e}")).font(k.ty.small).color(c.danger.fg).wrap().key("market-search-error"));
-        } else if m.searching && community.is_empty() {
-            body = body.child(row().w_full().center().py(20.0).child(rune_kit::Spinner::new().build(k)).key("market-searching"));
-        } else if community.is_empty() {
-            body = body.child(text("No community skills match").font(k.ty.small).color(c.text_faint).px(4.0).key("market-none"));
-        } else {
-            body = body.child(grid("grid/community".into(), &community, true));
-        }
-        if !m.timed_out.is_empty() && !m.searching {
-            let names: Vec<String> = m.timed_out.iter().map(|t| market_source(t)).collect();
-            body = body.child(text(format!("No answer in time from {}", names.join(", "))).font(k.ty.small).color(c.text_faint).wrap().key("market-timeouts"));
-        }
-    } else if m.loaded {
-        let featured: Vec<&hermes::HubSkill> = m.featured.iter().filter(|x| keep(x)).collect();
-        if !featured.is_empty() {
-            body = body.child(heading("Featured", String::new()));
-            body = body.child(grid("grid/featured".into(), &featured, true));
-        }
-        // The official catalog by category, each collapsible.
-        let mut groups: Vec<(String, Vec<&hermes::HubSkill>)> = Vec::new();
-        for x in m.official.iter().filter(|x| keep(x)) {
-            let t = skill_category(&x.category);
-            match groups.iter_mut().find(|(g, _)| *g == t) {
-                Some((_, v)) => v.push(x),
-                None => groups.push((t, vec![x])),
-            }
-        }
-        groups.sort_by(|a, b| (a.0 == "Other", &a.0).cmp(&(b.0 == "Other", &b.0)));
-        if m.official.iter().any(|x| keep(x)) || featured.is_empty() {
-            body = body.child(heading("Official catalog", String::new()));
-        }
-        if groups.is_empty() && m.error.is_none() {
-            let none = if m.official.is_empty() { "The catalog is empty" } else { "Nothing to show here" };
-            body = body.child(text(none).font(k.ty.small).color(c.text_faint).px(4.0).key("market-empty"));
-        }
-        for (title, skills) in groups {
-            let collapsed = s.market_collapsed.contains(&title);
-            let t = title.clone();
-            let chevron = if collapsed { &rune_kit::glyphs::CHEVRON_RIGHT } else { &rune_kit::glyphs::CHEVRON_DOWN };
-            let have = skills.iter().filter(|x| market_installed(s, x)).count();
-            let count = if have > 0 { format!("{} · {have} installed", skills.len()) } else { format!("{}", skills.len()) };
-            body = body.child(
-                row()
-                    .w_full()
-                    .gap(6.0)
-                    .center_y()
-                    .pt(4.0)
-                    .child(IconButton::new(chevron).label(if collapsed { "Expand" } else { "Collapse" }).variant(IconButtonVariant::Ghost).on_press(move |s: &mut State| {
-                        if !s.market_collapsed.remove(&t) {
-                            s.market_collapsed.insert(t.clone());
-                        }
-                    }).build(k))
-                    .child(text(title.clone()).font(k.ty.ui_medium).color(c.text_base).shrink().truncate())
-                    .child(text(count).font(k.ty.small).color(c.text_faint))
-                    .key(format!("mgroup/{title}")),
-            );
-            if !collapsed {
-                body = body.child(grid(format!("mgrid/{title}"), &skills, false));
-            }
-        }
-    }
-    col().w_full().h_full().min_h(0.0).items_center().scroll(ScrollSpec { stick_bottom: false }).child(body)
-}
-
-fn market_card(s: &State, x: &hermes::HubSkill, show_category: bool, k: &Kit) -> El {
-    let c = &k.c;
-    let m = &s.h.market;
-    let installed = market_installed(s, x);
-    let action: El = if let Some(job) = m.job(&x.identifier) {
-        row()
-            .gap(6.0)
-            .center_y()
-            .child(rune_kit::Spinner::new().build(k))
-            .child(text(if job.install { "Installing…" } else { "Removing…" }).font(k.ty.small).color(c.text_muted))
-    } else if m.installed_name(x).is_some() {
-        // Installed from the hub: it can go again (a second press confirms).
-        let confirming = s.confirm_uninstall.as_deref() == Some(x.identifier.as_str());
-        let hub = x.clone();
-        let mut r = row().gap(6.0).center_y();
-        if !confirming {
-            r = r.child(text("Installed").font(k.ty.small).color(c.text_faint));
-        }
-        r.child(
-            Button::new(if confirming { "Confirm uninstall" } else { "Uninstall" })
-                .variant(if confirming { ButtonVariant::Danger } else { ButtonVariant::Ghost })
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut State| {
-                    if s.confirm_uninstall.as_deref() == Some(hub.identifier.as_str()) {
-                        s.confirm_uninstall = None;
-                        s.h.market_uninstall(&hub);
-                    } else {
-                        s.confirm_uninstall = Some(hub.identifier.clone());
-                    }
-                })
-                .build(k),
-        )
-    } else if installed {
-        text("Installed").font(k.ty.small).color(c.text_faint)
-    } else {
-        let hub = x.clone();
-        Button::new("Install")
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .disabled(s.h.conn != Conn::Connected)
-            .on_press(move |s: &mut State| s.h.market_install(&hub))
-            .build(k)
-    };
-    let top = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(text(x.name.clone()).font(k.ty.ui_medium).color(c.text_base).truncate().shrink().grow(1.0))
-        .child(action);
-    let mut card = col().w_full().h_full().gap(6.0).padding(12.0).radius(10.0).fill(c.layer_01).border(1.0, c.border_base).child(top);
-    card = card.child(
-        text(if x.description.is_empty() { "No description".to_owned() } else { x.description.clone() })
-            .font(k.ty.small)
-            .color(c.text_muted)
-            .wrap()
-            .max_lines(3)
-            .grow(1.0),
-    );
-    // Where it comes from, and how far it is trusted.
-    let mut meta = Vec::new();
-    if show_category && !x.category.is_empty() {
-        meta.push(skill_category(&x.category));
-    }
-    let source = market_source(&x.source);
-    if !source.is_empty() {
-        meta.push(source);
-    }
-    match x.trust.as_str() {
-        "builtin" => meta.push("Built in".into()),
-        "trusted" => meta.push("Trusted".into()),
-        "community" => meta.push("Community".into()),
-        _ => {}
     }
     if !meta.is_empty() {
         card = card.child(text(meta.join("  ·  ")).font(k.ty.small).color(c.text_faint).truncate());
@@ -5999,6 +5769,34 @@ fn appearance_section(s: &State, k: &Kit) -> El {
                 .key("theme"),
         );
 
+    // Accent color picker (available on all platforms, defaulting to Mint).
+    const ACCENTS: [(&str, &str); 5] = [
+        ("mint", "Mint"),
+        ("amber", "Amber"),
+        ("ice", "Ice"),
+        ("crimson", "Crimson"),
+        ("titanium", "Titanium"),
+    ];
+    let accent_picked = ACCENTS.iter().position(|(id, _)| *id == s.cfg.accent).unwrap_or(0);
+    let accent_labels: [&str; 5] = ACCENTS.map(|(_, label)| label);
+    section = section.child(
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(text("Accent color").font(k.ty.small_medium).color(k.c.text_muted))
+            .child(
+                SegmentedControl::new(&accent_labels, Some(accent_picked))
+                    .label("Accent color")
+                    .width(None)
+                    .on_pick(|s: &mut State, i, _| {
+                        s.cfg.accent = ACCENTS[i.min(4)].0.to_owned();
+                        config::save(&s.cfg);
+                    })
+                    .build(k)
+                    .key("accent-color"),
+            ),
+    );
+
     #[cfg(target_os = "android")]
     {
         const ICONS: [(&str, &[u8]); 5] = [
@@ -6092,8 +5890,19 @@ const FRAME: f32 = 8.0;
 const TEXT_SCALE: f32 = if cfg!(target_os = "android") { 1.2 } else { 1.0 };
 
 /// The kit, its type scaled by [`TEXT_SCALE`].
-fn kit(dark: bool) -> Kit {
-    let mut k = Kit::neutral(dark);
+fn kit(dark: bool, accent_name: &str) -> Kit {
+    let (accent, accent_fg) = accent_color(accent_name);
+    let (bg, fg) = if dark {
+        (hex("#111214").unwrap(), hex("#e6e7ea").unwrap())
+    } else {
+        (hex("#faf9f5").unwrap(), hex("#1c1917").unwrap())
+    };
+    let mut k = Kit::from_palette(PaletteSeed { bg, fg, accent });
+    k.c.submit_fg = accent_fg;
+    k.c.submit_icon = accent_fg;
+    k.c.text_accent = accent;
+    k.c.icon_accent = accent;
+    k.c.border_focus = accent;
     if TEXT_SCALE != 1.0 {
         let t = &mut k.ty;
         for s in [
@@ -6137,7 +5946,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         rune::ColorScheme::Dark => true,
         rune::ColorScheme::System => cx.system_dark(),
     };
-    let k = kit(dark);
+    let k = kit(dark, &s.cfg.accent);
     // Popups (the model picker, the chat menu) mount here, over everything.
     let mut layer = Vec::new();
     let ([top, right, bottom, left], keyboard) = insets(cx);
@@ -6155,7 +5964,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         Page::Cron => cron_page(s, &k),
         Page::Skills => skills_page(s, &k),
         Page::Projects => projects_page(s, &k),
-        Page::Market => market_page(s, &k),
         Page::Chat => chat_pane(s, &k, dark, cx.hover_none(), &mut layer),
     };
     let title = match s.h.selected.as_deref() {
@@ -6163,7 +5971,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         _ if s.page == Page::Cron => "Automations".to_owned(),
         _ if s.page == Page::Skills => "Skills".to_owned(),
         _ if s.page == Page::Projects => "Projects".to_owned(),
-        _ if s.page == Page::Market => "Skill Repo".to_owned(),
         None => "New chat".to_owned(),
         Some(id) => s.h.row(id).map(|r| r.display_title().to_owned()).unwrap_or_else(|| "Chat".into()),
     };
@@ -6216,6 +6023,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .sidebar_padding(12.0, 10.0)
         .reduced_motion(cx.is_reduced_motion())
         .build(&k);
+    let body = row().w_full().h_full().child(desktop_rail(s, &k)).child(body.grow(1.0).min_w(0.0));
     finish(s, cx, &k, body, layer)
 }
 
@@ -6409,10 +6217,6 @@ fn new_state(net: Net, cfg: Config) -> State {
         skill_group: SkillGroup::default(),
         skill_status: SkillStatus::default(),
         skill_collapsed: HashSet::new(),
-        market_filter: TextEdit::new(""),
-        market_status: MarketStatus::default(),
-        market_collapsed: HashSet::new(),
-        confirm_uninstall: None,
         attachments: Vec::new(),
         todos_open: false,
         steer: None,
