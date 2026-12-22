@@ -42,9 +42,9 @@ Server → Client live events (notifications, no `id`):
 
 #### Sessions
 - `session.list` `{ archived?: boolean, limit?: number }` → `{ sessions: SessionSummary[] }`
-- `session.create` `{ title?: string, provider?: string, model?: string }` → `{ session: SessionSummary }`
+- `session.create` `{ title?: string, provider?: string, model?: string, effort?: string | null }` → `{ session: SessionSummary }`
 - `session.get` `{ session_id: string }` → `{ session, items: TranscriptItem[], todos, subagents, btw, pending_prompts, context, running }`
-- `session.update` `{ session_id: string, title?: string, archived?: boolean, provider?: string, model?: string }` → `{ session }`
+- `session.update` `{ session_id: string, title?: string, archived?: boolean, provider?: string, model?: string, effort?: string | null }` → `{ session }`
 - `session.delete` `{ session_id: string }` → `{ ok: true }`
 - `session.search` `{ query: string, limit?: number }` → `{ matches: SearchMatch[] }`
 - `session.rewind` `{ session_id: string, entry_id: string }` → `{ ok: true, restored_text?: string }`
@@ -64,6 +64,8 @@ Server → Client live events (notifications, no `id`):
 
 #### Models
 - `model.list` `{}` → `{ providers: ProviderInfo[], catalog: ProviderCatalogEntry[], default: ModelRef, cheap: ModelRef }`
+  - Each provider's `effort_levels` maps reasoning model IDs to supported effort strings. Hide the picker when fewer than two levels are available.
+  - Session summaries include `effort`. Changing models resets it unless explicitly set. Send `null` to reset. Pi reports the reset state as `off`, which means provider default when the model requires reasoning.
 - `provider.list` returns the catalog under `providers`. Entries with `chatgpt_login: true` support browser sign-in. Only offer a key field for `kind: "api_key"` or `"local"`.
 - `provider.login` `{ provider: "openai" | "openai-codex" }` stays pending while the requesting connection receives a private `provider.login.url` notification with `{ provider, url }`. Open the URL in the user's browser. Success returns the refreshed model list and `ok: true`.
 - If loopback cannot complete, send `provider.login.submit` with `{ url }` containing the full redirect. Send `provider.login.cancel` with `{}` to stop. Both can be notifications on the initiating socket. Disconnect or a five-minute timeout also ends sign-in. Keep sign-in URLs out of logs.

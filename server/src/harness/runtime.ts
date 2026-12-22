@@ -4,6 +4,7 @@ import { basename, extname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { WatchHandle } from "@earendil-works/chord/watch";
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
+import { getSupportedThinkingLevels, type ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type {
   AssistantMessage,
   ImageContent,
@@ -977,6 +978,7 @@ export class GyrRuntime {
     for (const meta of metas) {
       const convId = this.#sessionToConv.get(meta.sessionId) ?? parseConversationId(meta.sessionId);
       let modelRef: ModelRef | undefined;
+      let effort: ModelThinkingLevel | undefined;
       let running = false;
       if (convId !== undefined) {
         const ws = this.#watches.get(meta.sessionId);
@@ -986,6 +988,7 @@ export class GyrRuntime {
           if (conv) {
             const agent = await conv.agent(BACKGROUND_CONTEXT);
             modelRef = agent.model;
+            effort = agent.thinkingLevel;
             if (!running) {
               const live = await this.harness.snapshot(LiveDoc, convId, BACKGROUND_CONTEXT);
               running = Boolean(live?.run);
@@ -1003,6 +1006,7 @@ export class GyrRuntime {
         running,
         provider: modelRef?.provider,
         model: modelRef?.modelId,
+        effort,
         updated_at: meta.updatedAt,
         created_at: meta.createdAt,
       });
@@ -1010,17 +1014,28 @@ export class GyrRuntime {
     return summaries;
   }
 
-  async createSession(opts?: { title?: string; provider?: string; model?: string }): Promise<SessionSummary> {
+  #resolveEffort(ref: ModelRef | undefined, effort: string | null): ModelThinkingLevel {
+    // Pi omits the reasoning parameter at "off", including for models with mandatory reasoning.
+    if (effort === null) return "off";
+    const model = ref && this.models.getModel(ref.provider, ref.modelId);
+    const level = model && getSupportedThinkingLevels(model).find((value) => value === effort);
+    if (!level) throw new Error(`Unsupported reasoning effort for ${ref?.modelId ?? "this model"}: ${effort}`);
+    return level;
+  }
+
+  async createSession(opts?: { title?: string; provider?: string; model?: string; effort?: string | null }): Promise<SessionSummary> {
     const modelRef =
       opts?.provider && opts?.model
         ? { provider: opts.provider, modelId: opts.model }
         : this.#defaultModel;
+    const effort = this.#resolveEffort(modelRef, opts?.effort ?? null);
 
     const conv = await this.harness.createConversation(
       {
         ownership: { kind: "ownerless" },
         agent: {
           ...(modelRef ? { model: modelRef } : {}),
+          thinkingLevel: effort,
           cwd: this.config.workspaceDir,
         },
       },
@@ -1054,6 +1069,7 @@ export class GyrRuntime {
       running: false,
       provider: modelRef?.provider,
       model: modelRef?.modelId,
+      effort,
       updated_at: now,
       created_at: now,
     };
@@ -1103,6 +1119,7 @@ export class GyrRuntime {
         running,
         provider: agent.model?.provider,
         model: agent.model?.modelId,
+        effort: agent.thinkingLevel,
         updated_at: meta?.updatedAt ?? now,
         created_at: meta?.createdAt ?? now,
       },
@@ -1118,14 +1135,17 @@ export class GyrRuntime {
 
   async updateSession(
     sessionId: string,
-    patch: { title?: string; archived?: boolean; provider?: string; model?: string },
+    patch: { title?: string; archived?: boolean; provider?: string; model?: string; effort?: string | null },
   ): Promise<SessionSummary> {
     const conv = await this.#requireConversation(sessionId);
-    if (patch.provider && patch.model) {
-      await conv.configure(
-        { model: { provider: patch.provider, modelId: patch.model } },
-        BACKGROUND_CONTEXT,
-      );
+    const model = patch.provider && patch.model ? { provider: patch.provider, modelId: patch.model } : undefined;
+    if (model || patch.effort !== undefined) {
+      const current = await conv.agent(BACKGROUND_CONTEXT);
+      const switched = model && (model.provider !== current.model?.provider || model.modelId !== current.model?.modelId);
+      const thinkingLevel = patch.effort !== undefined
+        ? this.#resolveEffort(model ?? current.model ?? this.#defaultModel, patch.effort)
+        : switched ? "off" : current.thinkingLevel;
+      await conv.configure({ ...(model ? { model } : {}), thinkingLevel }, BACKGROUND_CONTEXT);
     }
 
     const existing = this.memory.getSessionMeta(sessionId);
@@ -1148,6 +1168,7 @@ export class GyrRuntime {
       running: Boolean(live?.run),
       provider: agent.model?.provider,
       model: agent.model?.modelId,
+      effort: agent.thinkingLevel,
       updated_at: meta?.updatedAt ?? Date.now(),
       created_at: meta?.createdAt ?? Date.now(),
     };
@@ -1248,6 +1269,7 @@ export class GyrRuntime {
       running: false,
       provider: agent.model?.provider,
       model: agent.model?.modelId,
+      effort: agent.thinkingLevel,
       updated_at: now,
       created_at: now,
     };

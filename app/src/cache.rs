@@ -55,6 +55,7 @@ pub struct Row {
 pub struct CachedChat {
     pub id: String,
     pub model: Option<(String, String)>,
+    pub effort: Option<String>,
     pub items: Vec<CachedItem>,
 }
 
@@ -198,7 +199,7 @@ pub fn snapshot(h: &Hermes, key: &str) -> Cache {
         }
         let items: Vec<CachedItem> = items.into_iter().rev().take(MAX_ITEMS).collect::<Vec<_>>().into_iter().rev().collect();
         bytes += items.iter().map(text_len).sum::<usize>();
-        chats.push(CachedChat { id: id.clone(), model: chat.model.clone(), items });
+        chats.push(CachedChat { id: id.clone(), model: chat.model.clone(), effort: chat.effort.clone(), items });
     }
     Cache { version: VERSION, key: key.to_owned(), selected, sessions, chats }
 }
@@ -226,6 +227,7 @@ pub fn apply(h: &mut Hermes, c: Cache) -> Option<String> {
         let mut chat = Chat::default();
         chat.items = cc.items.into_iter().filter_map(unitem).collect();
         chat.model = cc.model;
+        chat.effort = cc.effort;
         chat.cached = true;
         h.chats.insert(cc.id, chat);
     }
@@ -282,6 +284,7 @@ mod tests {
         chat.running = true;
         chat.loading = true;
         chat.model = Some(("anthropic".into(), "claude".into()));
+        chat.effort = Some("high".into());
         h.chats.insert("a".into(), chat);
         h.selected = Some("a".into());
         h
@@ -303,6 +306,7 @@ mod tests {
         let chat = &h.chats["a"];
         assert!(chat.cached && !chat.running && !chat.loading && chat.activity.is_none());
         assert_eq!(chat.model, Some(("anthropic".into(), "claude".into())));
+        assert_eq!(chat.effort.as_deref(), Some("high"));
         // The streaming reply and the running tool are left out; the rest comes back finished.
         assert_eq!(chat.items.len(), 6);
         assert!(matches!(&chat.items[0], Item::User { text, row_id: None, files, .. } if text == "hi" && files == &["x.png"]));

@@ -78,6 +78,7 @@ pub struct ProviderLogin {
 #[derive(Default)]
 pub struct Models {
     pub providers: Vec<Provider>,
+    pub effort_levels: HashMap<(String, String), Vec<String>>,
     pub catalog: Vec<ProviderCatalogEntry>,
     pub loaded: bool,
     pub loading: bool,
@@ -283,6 +284,7 @@ pub struct Chat {
     lost: Vec<Lost>,
     /// The model this chat runs on, `(provider, model)`.
     pub model: Option<(String, String)>,
+    pub effort: Option<String>,
     /// A `session.rewind` is on the wire.
     pub rewinding: bool,
     /// A message waiting for its HTTP uploads to complete.
@@ -610,7 +612,7 @@ enum Pending {
     Archive { id: String, archived: bool },
     Search(String),
     ModelList,
-    ModelSet { chat: String, before: Option<(String, String)> },
+    ModelSet { chat: String, before: Option<(String, String)>, before_effort: Option<String> },
     ProviderSet { id: String },
     ProviderRemove { id: String },
     Edit { chat: String, text: String },
@@ -779,7 +781,6 @@ pub struct Hermes {
     pub skills: Skills,
     pub projects: Projects,
     pub models: Models,
-    pub draft_model: Option<(String, String)>,
     pub notices: Vec<(String, String, String)>,
     pub list_seq: u64,
     pub open_request: Option<String>,
@@ -914,7 +915,6 @@ impl Hermes {
             skills: Skills::default(),
             projects: Projects::default(),
             models: Models::default(),
-            draft_model: None,
             notices: Vec::new(),
             list_seq: 0,
             open_request: None,
@@ -1241,11 +1241,15 @@ impl Hermes {
 
     fn create_session_for_draft(&mut self) {
         let mut params = json!({});
-        if let Some((provider, model)) = &self.draft_model {
+        let draft = self.chats.get(DRAFT);
+        if let Some((provider, model)) = draft.and_then(|c| c.model.as_ref()) {
             if !provider.is_empty() && !model.is_empty() {
                 params["provider"] = json!(provider);
                 params["model"] = json!(model);
             }
+        }
+        if let Some(effort) = draft.and_then(|c| c.effort.as_ref()) {
+            params["effort"] = json!(effort);
         }
         self.call("session.create", params, Pending::Create);
     }
@@ -2063,6 +2067,7 @@ impl Hermes {
         self.models.loading = false;
         self.models.loaded = true;
         self.models.error = None;
+        self.models.effort_levels.clear();
         self.models.providers = r
             .get("providers")
             .and_then(Value::as_array)
@@ -2075,8 +2080,16 @@ impl Hermes {
                             .iter()
                             .filter_map(|m| m.as_str().map(str::to_owned))
                             .collect();
+                        let slug = str_of(p, "slug");
+                        if let Some(levels) = p["effort_levels"].as_object() {
+                            for (model, values) in levels {
+                                if let Ok(options) = serde_json::from_value::<Vec<String>>(values.clone()) {
+                                    self.models.effort_levels.insert((slug.clone(), model.clone()), options);
+                                }
+                            }
+                        }
                         (!models.is_empty()).then(|| Provider {
-                            slug: str_of(p, "slug"),
+                            slug,
                             name: str_of(p, "name"),
                             models,
                         })
@@ -2111,41 +2124,50 @@ impl Hermes {
     }
 
     pub fn current_model(&self) -> Option<(String, String)> {
-        match self.selected.as_deref() {
-            None | Some(DRAFT) => self.draft_model.clone().or_else(|| self.models.default.clone()),
-            Some(id) => self.chats.get(id).and_then(|c| c.model.clone()).or_else(|| self.models.default.clone()),
-        }
+        self.current().and_then(|c| c.model.clone()).or_else(|| self.models.default.clone())
     }
 
     pub fn pick_model(&mut self, provider: &str, model: &str) {
         let pick = (provider.to_owned(), model.to_owned());
-        match self.selected.clone() {
-            None => self.draft_model = Some(pick),
-            Some(id) if id == DRAFT => self.draft_model = Some(pick),
-            Some(id) => {
-                if self.chats.get(&id).and_then(|c| c.runtime_id.as_ref()).is_none() {
-                    return self.toast("This chat is still opening; pick again in a moment", true);
-                }
-                let before = self.chats.get_mut(&id).and_then(|c| c.model.replace(pick.clone()));
-                self.call(
-                    "session.update",
-                    json!({"session_id": id, "provider": pick.0, "model": pick.1}),
-                    Pending::ModelSet { chat: id, before },
-                );
-            }
-        }
+        let effort = self.current().filter(|c| c.model.as_ref() == Some(&pick)).and_then(|c| c.effort.clone());
+        self.set_model(pick, effort, json!({"provider": provider, "model": model}));
     }
 
-    fn hand_over_pick(&mut self, chat: &str, before: &Option<(String, String)>) {
+    pub fn pick_effort(&mut self, level: &str) {
+        let Some(model) = self.current_model() else { return };
+        let effort = (level != "default").then(|| level.to_owned());
+        let params = json!({"effort": effort});
+        self.set_model(model, effort, params);
+    }
+
+    fn set_model(&mut self, model: (String, String), effort: Option<String>, mut params: Value) {
+        let id = self.selected.clone().unwrap_or_default();
+        let chat = self.chats.entry(id.clone()).or_default();
+        if id != DRAFT && chat.runtime_id.is_none() {
+            return self.toast("This chat is still opening; pick again in a moment", true);
+        }
+        let before = chat.model.replace(model);
+        let before_effort = std::mem::replace(&mut chat.effort, effort);
+        if id == DRAFT {
+            return;
+        }
+        params["session_id"] = json!(id);
+        self.call("session.update", params, Pending::ModelSet { chat: id, before, before_effort });
+    }
+
+    fn hand_over_pick(&mut self, chat: &str, model: Option<(String, String)>, effort: Option<String>) {
         let newer = self
             .pending
             .iter_mut()
             .filter(|(_, p)| matches!(p, Pending::ModelSet { chat: c, .. } if c == chat))
             .min_by_key(|(id, _)| **id);
-        if let Some((_, Pending::ModelSet { before: next_before, .. })) = newer {
-            *next_before = before.clone();
+        if let Some((_, Pending::ModelSet { before, before_effort, .. })) = newer {
+            *before = model;
+            *before_effort = effort;
         } else if let Some(c) = self.chats.get_mut(chat) {
-            c.model = before.clone();
+            c.model = model;
+            c.effort = effort;
+            self.cache_dirty = true;
         }
     }
 
@@ -2443,6 +2465,7 @@ impl Hermes {
                     }
                     if let Some(model) = r.get("session").and_then(model_from_session) {
                         chat.model = Some(model);
+                        chat.effort = non_empty(str_of(&r["session"], "effort"));
                     }
                     chat.running = r.get("running").and_then(Value::as_bool).unwrap_or(false);
                     if chat.needs_attention() {
@@ -2475,8 +2498,8 @@ impl Hermes {
                 }
                 let mut chat = self.chats.remove(DRAFT).unwrap_or_default();
                 chat.runtime_id = Some(id.clone());
-                chat.model = model_from_session(&session).or_else(|| self.draft_model.clone());
-                self.draft_model = None;
+                chat.model = model_from_session(&session).or(chat.model);
+                chat.effort = non_empty(str_of(&session, "effort"));
                 let first = chat.queued.first().map(|q| q.text.clone()).unwrap_or_default();
                 self.chats.insert(id.clone(), chat);
                 let mut row = self.parse_session_summary(&session).unwrap_or_else(|| SessionRow {
@@ -2568,9 +2591,7 @@ impl Hermes {
             Pending::ModelSet { chat, .. } => {
                 if let Some(session) = r.get("session") {
                     if let Some(m) = model_from_session(session) {
-                        if let Some(c) = self.chats.get_mut(&chat) {
-                            c.model = Some(m);
-                        }
+                        self.hand_over_pick(&chat, Some(m), non_empty(str_of(session, "effort")));
                     }
                     self.apply_session_summary(session);
                 }
@@ -2838,9 +2859,9 @@ impl Hermes {
                 self.models.loaded = true;
                 self.models.error = Some(msg);
             }
-            Pending::ModelSet { chat, before } => {
-                self.hand_over_pick(&chat, &before);
-                self.toast(format!("Couldn't switch the model: {msg}"), true);
+            Pending::ModelSet { chat, before, before_effort } => {
+                self.hand_over_pick(&chat, before, before_effort);
+                self.toast(format!("Couldn't update model settings: {msg}"), true);
             }
             Pending::ProviderSet { .. } | Pending::ProviderRemove { .. } => {
                 self.models.saving_provider = None;
@@ -2963,6 +2984,7 @@ impl Hermes {
             if let Some(c) = self.chats.get_mut(&id) {
                 if c.model.is_none() {
                     c.model = Some(m);
+                    c.effort = non_empty(str_of(row, "effort"));
                 }
             }
         }

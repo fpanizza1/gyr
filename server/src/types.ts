@@ -1,3 +1,4 @@
+import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ModelRef } from "@earendil-works/pi-durable";
 
 export interface AttachmentRecord {
@@ -17,6 +18,7 @@ export interface SessionSummary {
   running: boolean;
   provider?: string;
   model?: string;
+  effort?: ModelThinkingLevel;
   updated_at: number;
   created_at: number;
 }

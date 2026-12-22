@@ -19,6 +19,7 @@ use std::rc::Rc;
 
 use rune::{AppSpec, Cx, El, InlineAlign, InlineBox, KeyEvent, PointerPress, ScrollSpec, TextEdit, Tx, col, el, memo, row, text};
 use rune_kit::shell::{PaneState, RowStatus, Sidebar, SidebarRow, SplitView, Toolbar};
+use rune_kit::{Select, SelectOption, SelectState};
 use rune_kit::{Button, ButtonVariant, ControlSize, PaletteSeed, IconButton, IconButtonVariant, InlineBoxItem, InlineDecorations, Kit, Markdown, MenuItem, SegmentedControl, Switch, TextArea, TextInput, context_menu};
 
 use config::Config;
@@ -86,6 +87,7 @@ pub(crate) struct State {
     menu: Option<(String, PointerPress)>,
     /// The composer's model picker is open.
     pub(crate) choosing_model: bool,
+    effort_picker: SelectState,
     picker_filter: TextEdit,
     /// The searchable "Manage models" panel is open.
     pub(crate) managing_models: bool,
@@ -828,6 +830,7 @@ impl State {
 
     fn close_detail(&mut self) {
         self.choosing_model = false;
+        self.effort_picker = SelectState::default();
         self.managing_models = false;
         self.model_filter.focused = false;
         self.provider_filter.focused = false;
@@ -2854,7 +2857,7 @@ fn land_trigger(chat: &str, target: String) -> El {
     })
 }
 
-fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool) -> El {
+fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -> El {
     let c = &k.c;
     let key = s.h.selected.clone().unwrap_or_default();
     let chat = s.h.current();
@@ -3092,7 +3095,8 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool) -> El {
         .on_press(|s: &mut State, tx: &mut Tx| s.pick_attachments(tx))
         .build(k)
         .key("attach");
-    let mut bar = row().w_full().center_y().gap(6.0).child(clip).child(model_picker(s, k)).child(el().grow(1.0));
+    let mut bar = row().w_full().center_y().gap(6.0).child(clip).child(model_picker(s, k))
+        .children(effort_picker(s, k, layer)).child(el().grow(1.0));
     if let Some(m) = chat.and_then(|c| context_meter(c, k)) {
         bar = bar.child(m);
     }
@@ -3559,6 +3563,46 @@ fn model_picker(s: &State, k: &Kit) -> El {
         })
         .build(k)
         .shrink()
+}
+
+fn effort_picker(s: &State, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
+    let levels = s.h.models.effort_levels.get(&s.h.current_model()?)?;
+    if levels.len() < 2 {
+        return None;
+    }
+    // Pi's unset level is "off". For models that require reasoning, offer a reset
+    // to provider defaults without suggesting that reasoning can be disabled.
+    let can_disable = levels.iter().any(|level| level == "off");
+    let current = s.h.current().and_then(|c| c.effort.as_deref())
+        .filter(|level| levels.iter().any(|v| v == level))
+        .unwrap_or(if can_disable { "off" } else { "default" });
+    let options = (!can_disable).then_some(SelectOption::new("default", "Default")).into_iter()
+        .chain(levels.iter().map(|level| {
+            let label = match level.as_str() {
+                "off" => "Off",
+                "minimal" => "Minimal",
+                "low" => "Low",
+                "medium" => "Medium",
+                "high" => "High",
+                "xhigh" => "Extra high",
+                "max" => "Max",
+                other => other,
+            };
+            SelectOption::new(level.clone(), label)
+        }));
+    Some(Select::options("effort", options)
+        .label("Reasoning effort")
+        .help("Reasoning effort for this chat")
+        .leading(text("Effort").font(k.ty.small).color(k.c.text_muted))
+        .control_size(ControlSize::Small)
+        .boundary("chat-pane")
+        .current(Some(current))
+        .open_state(&s.effort_picker, |s: &mut State| &mut s.effort_picker)
+        .on_choose(|s: &mut State, level, _| {
+            s.h.pick_effort(level);
+            s.sync_toast_timer();
+        })
+        .build(k, layer))
 }
 
 fn model_selection_page(s: &State, k: &Kit) -> El {
@@ -6025,7 +6069,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         rune::ColorScheme::System => cx.system_dark(),
     };
     let k = kit(dark, &s.cfg.accent);
-    let layer = Vec::new();
+    let mut layer = Vec::new();
     let ([top, right, bottom, left], keyboard) = insets(cx);
     let (window_w, window_h) = cx.window_size();
     let narrow = window_w - left - right < NARROW;
@@ -6046,7 +6090,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         (Page::Cron, None) => cron_page(s, &k),
         (Page::Skills, None) => skills_page(s, &k),
         (Page::Projects, None) => projects_page(s, &k),
-        (Page::Chat, None) => chat_pane(s, &k, dark, cx.hover_none()),
+        (Page::Chat, None) => chat_pane(s, &k, dark, cx.hover_none(), &mut layer),
     };
     let title = match s.h.selected.as_deref() {
         _ if s.managing_models => "Models & providers".into(),
@@ -6325,6 +6369,7 @@ fn new_state(net: Net, cfg: Config) -> State {
         menu: None,
         renaming: None,
         choosing_model: false,
+        effort_picker: SelectState::default(),
         picker_filter: TextEdit::new(""),
         managing_models: false,
         models_tab: ModelsTab::Models,

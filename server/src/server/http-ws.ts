@@ -537,6 +537,7 @@ export class GyrServer {
           title: asOptionalString(params.title),
           provider: asOptionalString(params.provider),
           model: asOptionalString(params.model),
+          effort: parseEffort(params.effort),
         });
         return { session };
       }
@@ -551,6 +552,7 @@ export class GyrServer {
           archived: typeof params.archived === "boolean" ? params.archived : undefined,
           provider: asOptionalString(params.provider),
           model: asOptionalString(params.model),
+          effort: parseEffort(params.effort),
         });
         return { session };
       }
@@ -870,6 +872,10 @@ function requireString(value: unknown, field: string): string {
     throw new RpcError(-32602, `${field} is required`);
   }
   return value.trim();
+}
+
+function parseEffort(value: unknown): string | null | undefined {
+  return value == null ? value : requireString(value, "effort");
 }
 
 function asOptionalString(value: unknown): string | undefined {

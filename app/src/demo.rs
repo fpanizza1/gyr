@@ -101,7 +101,8 @@ fn connected(s: &mut State) {
         json!({
             "providers": [
                 {"slug": "anthropic", "name": "Anthropic", "models": ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]},
-                {"slug": "deepseek", "name": "DeepSeek", "models": ["deepseek-flash", "deepseek-reasoner"]},
+                {"slug": "deepseek", "name": "DeepSeek", "models": ["deepseek-flash", "deepseek-reasoner"],
+                 "effort_levels": {"deepseek-reasoner": ["low", "high", "xhigh"]}},
                 {"slug": "openrouter", "name": "OpenRouter", "models": []},
             ],
             "default": {"provider": "anthropic", "modelId": "claude-sonnet-5-5"},
@@ -1003,12 +1004,13 @@ mod tests {
         rt2.update(|s, tx| {
             s.open(None);
             s.h.pick_model("deepseek", "deepseek-reasoner");
+            s.h.pick_effort("high");
             s.composer = rune::TextEdit::new("Hola");
             s.send(tx);
         });
         settle(&mut rt2);
         let create2 = rt2.state.h.sent.iter().rev().find(|f| f["method"] == "session.create").expect("a session is created");
-        assert_eq!(create2["params"], json!({"provider": "deepseek", "model": "deepseek-reasoner"}));
+        assert_eq!(create2["params"], json!({"provider": "deepseek", "model": "deepseek-reasoner", "effort": "high"}));
     }
 
     #[test]
@@ -1369,6 +1371,28 @@ mod tests {
         let ([cx, _, cw, _], _) = rt.presented("composer").unwrap();
         assert!(bx + bw <= cx + cw + 14.0, "send button ends at {}, past the message box ({})", bx + bw, cx + cw + 14.0);
         assert!(bw >= 24.0, "send button keeps its size ({bw})");
+    }
+
+    #[test]
+    fn effort_picker_uses_supported_levels_and_reverts_on_error() {
+        let mut rt = phone();
+        assert!(rt.find("effort-trigger").is_none());
+        rt.update(|s, _| s.h.pick_model("deepseek", "deepseek-reasoner"));
+        let id = rt.state.h.last_id();
+        answer(&mut rt, id, json!({"session": {"id":"s1", "provider":"deepseek", "model":"deepseek-reasoner", "effort":"low"}}));
+        settle(&mut rt);
+        rt.click("effort-trigger");
+        settle(&mut rt);
+        assert!(rt.find("effort-option-off").is_none());
+        assert!(rt.find("effort-option-default").is_some());
+        rt.click("effort-option-xhigh");
+        settle(&mut rt);
+        let sent = rt.state.h.sent.last().unwrap();
+        assert_eq!(sent["method"], "session.update");
+        assert_eq!(sent["params"], json!({"session_id":"s1", "effort":"xhigh"}));
+        let id = sent["id"].as_u64().unwrap();
+        refuse(&mut rt, id, json!({"code": -32000, "message": "unavailable"}));
+        assert_eq!(rt.state.h.current().unwrap().effort.as_deref(), Some("low"));
     }
 
     #[test]

@@ -242,7 +242,11 @@ describe("Gyr core unit & integration tests", () => {
       config.defaultModel = { provider: "faux", modelId: "faux-1" };
       config.cheapModel = { provider: "faux", modelId: "faux-1" };
 
-      const faux = fauxProvider({ provider: "faux", models: [{ id: "faux-1", input: ["text", "image"] }] });
+      const faux = fauxProvider({
+        provider: "faux",
+        models: [{ id: "faux-1", input: ["text", "image"], reasoning: true }, { id: "plain" }],
+      });
+      let receivedEffort: string | undefined;
       faux.setResponses([
         fauxAssistantMessage(
           [
@@ -252,7 +256,10 @@ describe("Gyr core unit & integration tests", () => {
           ],
           { stopReason: "toolUse" },
         ),
-        fauxAssistantMessage("All done! Your task is recorded."),
+        (_, options) => {
+          receivedEffort = options?.reasoning;
+          return fauxAssistantMessage("All done! Your task is recorded.");
+        },
       ]);
 
       const models = createModels();
@@ -333,8 +340,20 @@ describe("Gyr core unit & integration tests", () => {
           ws!.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
         });
 
-      const created = await call<{ session: { id: string } }>("session.create", { title: "Durability Check" });
+      const inventory = await call<{ providers: Array<{ slug: string; effort_levels: Record<string, string[]> }> }>("model.list");
+      const levels = inventory.providers.find((p) => p.slug === "faux")?.effort_levels;
+      assert.deepEqual(levels?.["faux-1"], ["off", "minimal", "low", "medium", "high"]);
+      assert.equal(levels?.plain, undefined);
+      type SessionResult = { session: { id: string; effort: string } };
+      const created = await call<SessionResult>("session.create", { title: "Durability Check", effort: "low" });
       const sessionId = created.session.id;
+      assert.equal(created.session.effort, "low");
+      const update = (patch: Record<string, unknown>) =>
+        call<SessionResult>("session.update", { session_id: sessionId, ...patch });
+      assert.equal((await update({ effort: "high" })).session.effort, "high");
+      await assert.rejects(update({ effort: "max" }), /Unsupported reasoning effort/);
+      await assert.rejects(update({ provider: "faux", model: "plain", effort: "high" }), /Unsupported reasoning effort/);
+      assert.equal((await update({ title: "Durability Check" })).session.effort, "high");
 
       await call("turn.submit", { session_id: sessionId, text: "Mark durability verified" });
 
@@ -346,6 +365,7 @@ describe("Gyr core unit & integration tests", () => {
       }
 
       assert.ok(events.some((e) => e.type === "todo.updated" && e.session_id === sessionId));
+      assert.equal(receivedEffort, "high");
 
       const detail = await call<{ items: Array<{ kind: string; text?: string }>; todos: Array<{ id: string }> }>(
         "session.get",
@@ -365,6 +385,9 @@ describe("Gyr core unit & integration tests", () => {
       // 5. Simulate process restart: reopen fresh GyrRuntime on the SAME SQLite files!
       runtime2 = await GyrRuntime.open({ config, models });
       const reopened = await runtime2.getSession(sessionId);
+      assert.equal(reopened.session.effort, "high");
+      assert.equal((await runtime2.listSessions()).find((s) => s.id === sessionId)?.effort, "high");
+      assert.equal((await runtime2.updateSession(sessionId, { provider: "faux", model: "plain" })).effort, "off");
       assert.ok(reopened.items.some((i) => i.kind === "assistant" && i.text?.includes("All done!")));
       assert.equal(reopened.todos.length, 1);
       assert.equal(reopened.todos[0].id, "t1");

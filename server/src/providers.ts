@@ -4,11 +4,13 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import {
   createProvider,
+  getSupportedThinkingLevels,
   type Api,
   type Credential,
   type CredentialInfo,
   type CredentialStore,
   type Model,
+  type ModelThinkingLevel,
   type MutableModels,
   type OAuthCredential,
   type Provider,
@@ -78,6 +80,7 @@ export interface ProviderListing {
   slug: string;
   name: string;
   models: string[];
+  effort_levels: Record<string, ModelThinkingLevel[]>;
 }
 
 export interface LocalProviderConfig {
@@ -680,6 +683,9 @@ export async function listAvailableProviders(models: MutableModels): Promise<Pro
       slug,
       name: models.getProvider(slug)?.name ?? slug,
       models: list.map((m) => m.id),
+      effort_levels: Object.fromEntries(
+        list.filter((m) => m.reasoning).map((m) => [m.id, getSupportedThinkingLevels(m)]),
+      ),
     }));
 }
 
