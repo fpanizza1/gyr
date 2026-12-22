@@ -76,6 +76,8 @@ pub(crate) struct State {
     archive_open: bool,
     /// How many runs each scheduled task's card lists.
     runs_shown: HashMap<String, usize>,
+    cron_history_job: Option<String>,
+    cron_history_date: CronHistoryDate,
     page: Page,
     form: Form,
     /// The chat a right-click menu is open for, and where.
@@ -1173,9 +1175,19 @@ fn is_empty_chat(s: &State, r: &hermes::SessionRow) -> bool {
         && s.h.chats.get(&r.id).is_none_or(|c| c.items.is_empty())
 }
 
+/// Date filter for the Cron history popup.
+#[derive(Clone, Copy, PartialEq, Default)]
+pub(crate) enum CronHistoryDate {
+    #[default]
+    All,
+    Today,
+    Last7Days,
+    Last30Days,
+}
+
 /// Chats started by a scheduled task: they live on the Scheduled tasks page, not in the sidebar.
 fn is_cron(r: &hermes::SessionRow) -> bool {
-    r.source.eq_ignore_ascii_case("cron")
+    r.source.eq_ignore_ascii_case("cron") || r.title.trim_start().starts_with("Cron: ")
 }
 
 fn entries(s: &State) -> Vec<Entry> {
@@ -3587,7 +3599,13 @@ fn cron_page(s: &State, k: &Kit) -> El {
     }
     // Each task's runs (Hermes titles them "<task name> · <when>"), newest first.
     // Runs that never got a message (a task whose script found nothing to do) are left out.
-    let runs: Vec<&hermes::SessionRow> = s.h.sessions.iter().filter(|r| is_cron(r) && !is_empty_chat(s, r)).collect();
+    let runs: Vec<&hermes::SessionRow> = s
+        .h
+        .sessions
+        .iter()
+        .chain(s.h.archived_sessions.iter())
+        .filter(|r| is_cron(r) && !is_empty_chat(s, r))
+        .collect();
     let mut claimed = HashSet::new();
     for job in &cron.jobs {
         let mine: Vec<&hermes::SessionRow> = runs.iter().copied().filter(|r| run_of(r, job)).collect();
@@ -3606,6 +3624,7 @@ fn cron_page(s: &State, k: &Kit) -> El {
 /// Whether a scheduled task started this chat: its title is the task's name (then " · <when>").
 fn run_of(r: &hermes::SessionRow, job: &hermes::CronJob) -> bool {
     let t = r.title.trim();
+    let t = t.strip_prefix("Cron: ").unwrap_or(t).trim();
     [job.name.trim(), job.id.trim()].into_iter().filter(|n| !n.is_empty()).any(|n| t == n || t.starts_with(&format!("{n} ·")) || t.starts_with(&format!("{n} -")))
 }
 
@@ -3707,11 +3726,23 @@ fn cron_card(s: &State, job: &hermes::CronJob, runs: &[&hermes::SessionRow], k: 
     if !job.last_error.is_empty() {
         card = card.child(text(job.last_error.clone()).font(k.ty.small).color(c.danger.fg).wrap().max_lines(3).selectable(true));
     }
-    let (id1, id2, id3, id4) = (job.id.clone(), job.id.clone(), job.id.clone(), job.id.clone());
+    let (id1, id2, id3, id4, id_hist, id_hist2) = (job.id.clone(), job.id.clone(), job.id.clone(), job.id.clone(), job.id.clone(), job.id.clone());
     let enabled = job.enabled;
     let delivers_here = job.deliver.split(',').any(|d| d.trim().eq_ignore_ascii_case(hermes::DELIVER_HERE));
     let confirming = s.confirm_delete.as_deref() == Some(job.id.as_str());
+    let hist_label = if runs.is_empty() { "History".to_owned() } else { format!("History ({})", runs.len()) };
     let mut actions = row().gap(6.0).pt(4.0).center_y().flex_wrap().child(
+        Button::new(hist_label)
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .help("Open run history")
+            .on_press(move |s: &mut State| {
+                s.cron_history_job = Some(id_hist.clone());
+                s.cron_history_date = CronHistoryDate::All;
+            })
+            .build(k)
+            .key(format!("cron-history/{}", job.id)),
+    ).child(
         Button::new("Run now")
             .variant(ButtonVariant::Neutral)
             .control_size(ControlSize::Small)
@@ -3770,10 +3801,156 @@ fn cron_card(s: &State, job: &hermes::CronJob, runs: &[&hermes::SessionRow], k: 
     if busy {
         actions = actions.child(rune_kit::Spinner::new().build(k));
     }
-    if !runs.is_empty() {
-        card = card.child(text("Runs").font(k.ty.small_medium).color(c.text_muted).pt(4.0)).child(run_list(s, &job.id, runs, true, k));
-    }
+    let _ = id_hist2;
     card.child(actions)
+}
+
+fn cron_history_matches_date(started_at: f64, filter: CronHistoryDate) -> bool {
+    use chrono::{Local, TimeZone};
+    if filter == CronHistoryDate::All {
+        return true;
+    }
+    if started_at <= 0.0 {
+        return false;
+    }
+    let Some(at) = Local.timestamp_opt(started_at as i64, 0).single() else { return false };
+    let now = Local::now();
+    match filter {
+        CronHistoryDate::All => true,
+        CronHistoryDate::Today => at.date_naive() == now.date_naive(),
+        CronHistoryDate::Last7Days => (now.date_naive() - at.date_naive()).num_days() <= 7,
+        CronHistoryDate::Last30Days => (now.date_naive() - at.date_naive()).num_days() <= 30,
+    }
+}
+
+fn cron_history_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    let Some(job_id) = s.cron_history_job.as_deref() else { return };
+    let Some(job) = s.h.cron.jobs.iter().find(|j| j.id == job_id) else { return };
+    let c = &k.c;
+    let title = if job.name.trim().is_empty() { job.id.clone() } else { job.name.clone() };
+
+    let all_runs: Vec<&hermes::SessionRow> = s
+        .h
+        .sessions
+        .iter()
+        .chain(s.h.archived_sessions.iter())
+        .filter(|r| is_cron(r) && !is_empty_chat(s, r) && run_of(r, job))
+        .collect();
+    let total = all_runs.len();
+    let filtered: Vec<&hermes::SessionRow> = all_runs
+        .into_iter()
+        .filter(|r| cron_history_matches_date(r.started_at, s.cron_history_date))
+        .collect();
+    let shown = filtered.len();
+
+    let date_idx = match s.cron_history_date {
+        CronHistoryDate::All => 0,
+        CronHistoryDate::Today => 1,
+        CronHistoryDate::Last7Days => 2,
+        CronHistoryDate::Last30Days => 3,
+    };
+    let date_bar = SegmentedControl::new(&["All", "Today", "7 days", "30 days"], Some(date_idx))
+        .label("Date")
+        .width(None)
+        .on_pick(|s: &mut State, i, _| {
+            s.cron_history_date = match i {
+                1 => CronHistoryDate::Today,
+                2 => CronHistoryDate::Last7Days,
+                3 => CronHistoryDate::Last30Days,
+                _ => CronHistoryDate::All,
+            };
+        })
+        .build(k)
+        .key("cron-history-date");
+
+    let mut list = col().w_full().gap(6.0);
+    if filtered.is_empty() {
+        list = list.child(
+            col()
+                .w_full()
+                .items_center()
+                .py(40.0)
+                .child(text("No runs in this date range").font(k.ty.body).color(c.text_muted)),
+        );
+    } else {
+        for r in &filtered {
+            let when_label = Some(when(r.started_at))
+                .filter(|w| !w.is_empty())
+                .unwrap_or_else(|| "Run".into());
+            let preview = r.preview.trim();
+            let id = r.id.clone();
+            let unread = s.h.chats.get(&r.id).is_some_and(|ch| ch.unread);
+            let mut head = row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(text(when_label).font(k.ty.ui_medium).color(c.text_base));
+            if unread {
+                head = head.child(el().size(6.0, 6.0).radius(3.0).fill(c.info.icon));
+            }
+            let mut item = col().w_full().gap(2.0).child(head);
+            if !preview.is_empty() {
+                item = item.child(text(preview.to_owned()).font(k.ty.small).color(c.text_muted).wrap().max_lines(2));
+            }
+            list = list.child(
+                el()
+                    .w_full()
+                    .px(12.0)
+                    .py(10.0)
+                    .radius(8.0)
+                    .fill(c.layer_01)
+                    .hover(c.layer_02)
+                    .on_press(move |s: &mut State| {
+                        s.cron_history_job = None;
+                        s.open(Some(id.clone()));
+                    })
+                    .child(item)
+                    .key(format!("cron-hist-run/{}", r.id)),
+            );
+        }
+    }
+
+    let body = col()
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .gap(10.0)
+        .child(date_bar)
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(list),
+        );
+
+    let footer = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(text(format!("{shown} of {total} runs")).font(k.ty.small).color(c.text_faint).grow(1.0))
+        .child(
+            Button::new("Close")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.cron_history_job = None)
+                .build(k)
+                .key("cron-history-close"),
+        );
+
+    Dialog::new("cron-history-dialog", &title)
+        .description("Run history for this automation.")
+        .open(true)
+        .width(560.0)
+        .height(520.0)
+        .body_padded(true)
+        .on_close(|s: &mut State| s.cron_history_job = None)
+        .child(body)
+        .footer(footer)
+        .build(k, layer);
 }
 
 // ------------------------------------------------------------------------------------ skills
@@ -5859,6 +6036,7 @@ fn finish(s: &State, cx: &mut Cx<State>, k: &Kit, body: El, mut layer: Vec<El>) 
         layer.push(t);
     }
     models_dialog(s, k, &mut layer);
+    cron_history_dialog(s, k, &mut layer);
     let body = menu
         .on_close(|s: &mut State| {
             s.menu = None;
@@ -6000,6 +6178,8 @@ fn new_state(net: Net, cfg: Config) -> State {
         filter: TextEdit::new(""),
         archive_open: false,
         runs_shown: HashMap::new(),
+        cron_history_job: None,
+        cron_history_date: CronHistoryDate::All,
         page: Page::Chat,
         menu: None,
         renaming: None,
