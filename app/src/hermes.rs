@@ -2135,6 +2135,8 @@ impl Hermes {
                 self.cron.busy.clear();
                 self.skills.loading = false;
                 self.skills.busy.clear();
+                self.projects.loading = false;
+                self.projects.busy.clear();
                 self.searching = false;
                 self.forking = false;
                 for chat in self.chats.values_mut() {
@@ -2172,6 +2174,7 @@ impl Hermes {
                 self.load_models();
                 self.refresh_list();
                 self.cron_refresh();
+                self.projects_refresh();
                 self.archived_loading = false;
                 self.archived_dirty = false;
                 self.archived_keep.clear();
@@ -3584,7 +3587,8 @@ mod tests {
         h.select(Some("s1".into()));
         h.on_inbound(Inbound::Connected);
         let methods: Vec<&str> = h.sent.iter().filter_map(|f| f["method"].as_str()).collect();
-        assert_eq!(methods, vec!["session.get", "model.list", "session.list", "cron.list"]);
+        assert_eq!(methods, vec!["session.get", "model.list", "session.list", "cron.list", "project.list"]);
+        assert_eq!(h.sent[4]["params"], json!({"include_archived": false}));
         assert_eq!(h.sent[0]["params"], json!({"session_id": "s1"}));
         assert_eq!(h.sent[2]["params"], json!({"archived": false, "limit": 200}));
     }

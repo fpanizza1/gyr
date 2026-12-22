@@ -11,6 +11,8 @@ use crate::net::Inbound;
 
 pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("demo", demo),
+    ("projects", projects),
+    ("welcome", connected),
     ("archive", archive),
     ("settings", settings),
     ("search", search),
@@ -91,7 +93,7 @@ fn session_rows() -> Vec<Value> {
 
 fn connected(s: &mut State) {
     s.cfg.url = "http://homelab.lan:9130".into();
-    // Sends model.list (1), session.list archived=false (2), cron.list (3).
+    // Sends model.list (1), session.list archived=false (2), cron.list (3), project.list (4).
     s.h.on_inbound(Inbound::Connected);
     reply(
         s,
@@ -109,6 +111,19 @@ fn connected(s: &mut State) {
     let archived_id = s.h.last_id(); // session.list archived=true (triggered by first list reply)
     reply(s, archived_id, json!({"sessions": []}));
     reply(s, 3, json!({"jobs": []}));
+    reply(s, 4, json!({"projects": []}));
+}
+
+fn projects(s: &mut State) {
+    exchanges(s);
+    s.open_projects();
+    let id = s.h.last_id();
+    reply(s, id, json!({"projects":[
+        {"id":"home","name":"Home lab","description":"Backups, scheduled jobs and home automation.","session_ids":["s1","s7"]},
+        {"id":"trips","name":"Travel","session_ids":["s5","t1"]},
+        {"id":"food","name":"Weekly menu","session_ids":["s2","t2"]},
+        {"id":"dev","name":"Development","session_ids":["s4"]}
+    ]}));
 }
 
 fn exchange_items() -> Value {
@@ -577,7 +592,7 @@ fn attach(s: &mut State) {
 
 fn models(s: &mut State) {
     demo(s);
-    s.model_menu = true;
+    s.choosing_model = true;
 }
 
 /// A finished chat with a draft in the composer: the arrow is live.
@@ -1733,10 +1748,10 @@ mod tests {
         });
         settle(&mut rt);
 
-        // Settings shows a compact card with "Manage models…"; clicking it opens the searchable popup.
+        // Settings shows a compact card with "Manage models…"; clicking it opens the searchable page.
         let ([x, y, w, h], _) = rt.presented("models-manage").expect("Manage models button");
         tap(&mut rt, (x + w * 0.5, y + h * 0.5));
-        assert!(rt.state.models_dialog, "Manage models dialog opens");
+        assert!(rt.state.managing_models, "Manage models page opens");
 
         assert!(rt.presented("models-search").is_some());
         assert!(rt.presented("models-filter-all").is_some());
@@ -1788,14 +1803,14 @@ mod tests {
         tap(&mut rt, (x + w * 0.5, y + h * 0.5));
         assert!(rt.state.cfg.is_model_hidden("anthropic", "claude-haiku-5-5"));
 
-        // Close dialog via Done button.
+        // Leave the page via Done button.
         let ([x, y, w, h], _) = rt.presented("models-dialog-done").expect("Done button");
         tap(&mut rt, (x + w * 0.5, y + h * 0.5));
-        assert!(!rt.state.models_dialog);
+        assert!(!rt.state.managing_models);
 
         rt.update(|s, _| {
             s.page = crate::Page::Chat;
-            s.model_menu = true;
+            s.choosing_model = true;
         });
         settle(&mut rt);
         assert_eq!(rt.state.h.current_model(), Some(("deepseek".into(), "deepseek-flash".into())));
@@ -1819,7 +1834,7 @@ mod tests {
         assert!(has_all_hidden, "picker explains all models are hidden");
 
         rt.update(|s, _| {
-            s.model_menu = false;
+            s.choosing_model = false;
             s.open_settings();
         });
         settle(&mut rt);
@@ -1851,7 +1866,7 @@ mod tests {
                     external_available: false,
                 },
             ];
-            s.open_providers_dialog();
+            s.open_providers_page();
         });
         settle(&mut rt);
         assert!(rt.presented("provider-add-openai").is_some());
@@ -2151,6 +2166,83 @@ mod tests {
 
     fn text_shown(rt: &Runtime<State>, needle: &str) -> bool {
         rt.elements().into_iter().any(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains(needle)))
+    }
+
+    #[test]
+    fn project_management_expands_in_place_and_chat_opens_in_the_same_pane() {
+        let mut rt = desktop(projects);
+        let manage = at(&rt, "manage-project/home");
+        tap(&mut rt, manage);
+        assert_eq!(rt.state.managing_project.as_deref(), Some("home"));
+        assert!(rt.presented("projects-body").is_some());
+        let ([x, y, _, h], _) = rt.presented("project-chat/home/s7").expect("linked chat");
+        tap(&mut rt, (x + 32.0, y + h / 2.0));
+        assert_eq!(rt.state.h.selected.as_deref(), Some("s7"));
+        assert!(rt.presented("chat-pane").is_some());
+    }
+
+    #[test]
+    fn harbor_groups_chats_once_and_search_includes_collapsed_projects() {
+        let mut rt = desktop(exchanges);
+        rt.update(|s, _| s.h.projects_refresh());
+        let id = rt.state.h.last_id();
+        answer(&mut rt, id, json!({"projects":[
+            {"id":"a","name":"Home lab","session_ids":["s1","s4"]},
+            {"id":"b","name":"Other","session_ids":["s1","s2"]},
+            {"id":"c","name":"Old","archived":true,"session_ids":["s5"]}
+        ]}));
+        let keys = |s: &State| crate::entries(s).iter().map(|e| crate::entry_key(s, e)).collect::<Vec<_>>();
+        assert_eq!(&keys(&rt.state)[..6], ["project:a", "s:s1", "s:s4", "project:b", "s:s2", "h:Recent"]);
+        rt.update(|s, _| { s.collapsed_projects.insert("a".into()); });
+        assert!(!keys(&rt.state).contains(&"s:s1".to_string()));
+        rt.update(|s, _| s.filter = rune::TextEdit::new("backup script"));
+        assert_eq!(keys(&rt.state), ["s:s1"]);
+    }
+
+    #[test]
+    fn model_picker_search_matches_provider_and_model_names() {
+        let mut rt = desktop(models);
+        rt.update(|s, _| s.picker_filter = rune::TextEdit::new("OPUS"));
+        settle(&mut rt);
+        assert!(text_shown(&rt, "claude-opus-5-5"));
+        assert!(!text_shown(&rt, "claude-sonnet-5-5"));
+        rt.update(|s, _| s.picker_filter = rune::TextEdit::new("Anthropic"));
+        settle(&mut rt);
+        assert!(text_shown(&rt, "claude-sonnet-5-5"));
+        assert!(!text_shown(&rt, "deepseek-reasoner"));
+        rt.update(|s, _| s.picker_filter = rune::TextEdit::new("no such model"));
+        settle(&mut rt);
+        assert!(text_shown(&rt, "No matching models"));
+    }
+
+    #[test]
+    fn harbor_detail_navigation_preserves_the_chat_and_draft() {
+        let mut rt = desktop(exchanges);
+        rt.update(|s, _| {
+            s.composer = rune::TextEdit::new("Keep this draft");
+            s.open_settings();
+            s.open_providers_page();
+        });
+        settle(&mut rt);
+        let hide = at(&rt, "collapse-sidebar");
+        tap(&mut rt, hide);
+        assert!(!rt.state.sidebar.is_open());
+        let show = at(&rt, "expand-sidebar");
+        tap(&mut rt, show);
+        assert!(rt.state.sidebar.is_open());
+        for _ in 0..30 { rt.frame(0.016); }
+        assert!(rt.presented("models-page").is_some());
+        assert!(rt.presented("scheduled").is_some());
+        assert!(rt.presented("settings-body").is_none());
+        let point = at(&rt, "scheduled");
+        tap(&mut rt, point);
+        assert!(rt.state.page == crate::Page::Cron);
+        assert!(!rt.state.managing_models);
+        let point = at(&rt, "back-to-chat");
+        tap(&mut rt, point);
+        assert_eq!(rt.state.h.selected.as_deref(), Some("s1"));
+        assert_eq!(rt.state.composer.text, "Keep this draft");
+        assert!(rt.presented("chat-pane").is_some());
     }
 
     #[test]

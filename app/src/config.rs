@@ -27,6 +27,7 @@ pub struct Config {
     pub access_secret: String,
     /// `"light"`, `"dark"`, or empty to follow the system.
     pub theme: String,
+    pub accent: String,
     /// Android launcher icon color: `"mint"` (default), `"amber"`, `"ice"`, `"crimson"`, or `"titanium"`.
     pub app_icon: String,
     /// Provider slugs toggled off by default (e.g. `"openrouter"`). All models under a hidden

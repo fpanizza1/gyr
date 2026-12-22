@@ -19,7 +19,7 @@ use std::rc::Rc;
 
 use rune::{AppSpec, Cx, El, InlineAlign, InlineBox, KeyEvent, PointerPress, ScrollSpec, TextEdit, Tx, col, el, memo, row, text};
 use rune_kit::shell::{PaneState, RowStatus, Sidebar, SidebarRow, SplitView, Toolbar};
-use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, InlineBoxItem, InlineDecorations, Kit, Markdown, MenuItem, SegmentedControl, Switch, TextArea, TextInput, context_menu};
+use rune_kit::{Button, ButtonVariant, ControlSize, PaletteSeed, IconButton, IconButtonVariant, InlineBoxItem, InlineDecorations, Kit, Markdown, MenuItem, SegmentedControl, Switch, TextArea, TextInput, context_menu};
 
 use config::Config;
 use hermes::{Chat, Conn, Hermes, HermesUpdate, Item, channel_label};
@@ -31,7 +31,7 @@ static APP: std::sync::OnceLock<rune::AppHandle<State>> = std::sync::OnceLock::n
 
 /// Sidebar rows are virtualised, so every row (and channel header) shares one height: taller on
 /// a phone, for a finger and the larger type.
-const ROW: f32 = if cfg!(target_os = "android") { 60.0 } else { 46.0 };
+const ROW: f32 = if cfg!(target_os = "android") { 60.0 } else { 34.0 };
 /// The sidebar's single-line rows (New chat, Automations, the connection footer).
 const SHORT_ROW: f32 = if cfg!(target_os = "android") { 44.0 } else { 32.0 };
 
@@ -74,6 +74,8 @@ pub(crate) struct State {
     filter: TextEdit,
     /// Whether the sidebar's Archive folder is expanded.
     archive_open: bool,
+    collapsed_projects: HashSet<String>,
+    managing_project: Option<String>,
     /// How many runs each scheduled task's card lists.
     runs_shown: HashMap<String, usize>,
     cron_history_job: Option<String>,
@@ -83,14 +85,15 @@ pub(crate) struct State {
     /// The chat a right-click menu is open for, and where.
     menu: Option<(String, PointerPress)>,
     /// The composer's model picker is open.
-    pub(crate) model_menu: bool,
-    /// The searchable "Manage models" popup dialog is open.
-    pub(crate) models_dialog: bool,
-    /// Active tab inside the "Manage models" dialog (Models vs Providers).
+    pub(crate) choosing_model: bool,
+    picker_filter: TextEdit,
+    /// The searchable "Manage models" panel is open.
+    pub(crate) managing_models: bool,
+    /// Active tab inside the "Manage models" panel (Models vs Providers).
     pub(crate) models_tab: ModelsTab,
-    /// Search filter inside the "Manage models" dialog.
+    /// Search filter inside the "Manage models" panel.
     pub(crate) model_filter: TextEdit,
-    /// Optional provider slug filter inside the "Manage models" dialog (`None` = All).
+    /// Optional provider slug filter inside the "Manage models" panel (`None` = All).
     pub(crate) model_provider_filter: Option<String>,
     /// Search filter inside the Providers tab.
     pub(crate) provider_filter: TextEdit,
@@ -538,6 +541,9 @@ impl State {
         self.h.selected = None;
         self.h.listed_once = false;
         self.h.cron = Default::default();
+        self.h.projects = Default::default();
+        self.collapsed_projects.clear();
+        self.managing_project = None;
         self.h.hermes_update = HermesUpdate::None;
         self.hermes_update_hidden = None;
         self.page = Page::Chat;
@@ -819,7 +825,18 @@ impl State {
         });
     }
 
+    fn close_detail(&mut self) {
+        self.choosing_model = false;
+        self.managing_models = false;
+        self.model_filter.focused = false;
+        self.provider_filter.focused = false;
+        self.editing_provider = None;
+        self.confirm_remove_provider = None;
+        self.cron_history_job = None;
+    }
+
     fn open(&mut self, id: Option<String>) {
+        self.close_detail();
         self.pending_open = None;
         self.editing = None;
         self.hover_msg = None;
@@ -867,17 +884,17 @@ impl State {
             || self.steer.is_some()
             || self.menu.is_some()
             || self.msg_menu.is_some()
-            || self.model_menu
-            || self.models_dialog
+            || self.choosing_model
+            || self.managing_models
         {
             return;
         }
         self.composer.focused = true;
     }
 
-    pub(crate) fn open_models_dialog(&mut self, provider: Option<String>) {
-        self.model_menu = false;
-        self.models_dialog = true;
+    pub(crate) fn open_models_page(&mut self, provider: Option<String>) {
+        self.choosing_model = false;
+        self.managing_models = true;
         self.models_tab = ModelsTab::Models;
         self.model_provider_filter = provider;
         self.model_filter.focused = true;
@@ -887,9 +904,9 @@ impl State {
         }
     }
 
-    pub(crate) fn open_providers_dialog(&mut self) {
-        self.model_menu = false;
-        self.models_dialog = true;
+    pub(crate) fn open_providers_page(&mut self) {
+        self.choosing_model = false;
+        self.managing_models = true;
         self.models_tab = ModelsTab::Providers;
         self.provider_filter.focused = true;
         self.confirm_remove_provider = None;
@@ -1107,24 +1124,28 @@ impl State {
     }
 
     fn open_cron(&mut self) {
+        self.close_detail();
         self.page = Page::Cron;
         self.list_open = false;
         self.h.cron_refresh();
     }
 
     pub(crate) fn open_projects(&mut self) {
+        self.close_detail();
         self.page = Page::Projects;
         self.list_open = false;
         self.h.projects_refresh();
     }
 
     pub(crate) fn open_skills(&mut self) {
+        self.close_detail();
         self.page = Page::Skills;
         self.list_open = false;
         self.h.skills_refresh();
     }
 
     pub(crate) fn open_settings(&mut self) {
+        self.close_detail();
         self.form = Form::from(&self.cfg);
         self.page = Page::Settings;
         self.list_open = false;
@@ -1149,6 +1170,8 @@ impl State {
 enum Entry {
     ArchiveFolder { count: usize, open: bool },
     ArchivedChat(usize),
+    Project(usize),
+    ProjectChat(usize),
     Chat(usize),
     /// A muted section heading ("Chats", "In Archive", "In messages", "No archived chats").
     Heading(String),
@@ -1197,6 +1220,33 @@ fn entries(s: &State) -> Vec<Entry> {
 
     let mut out = Vec::new();
     if needle.is_empty() {
+        // A chat can belong to several projects. Give it one stable row in the first
+        // matching active project, preserving the session list's recency order.
+        let mut owner = HashMap::new();
+        for (i, project) in s.h.projects.list.iter().enumerate().filter(|(_, p)| !p.archived) {
+            for id in &project.session_ids {
+                owner.entry(id.as_str()).or_insert(i);
+            }
+        }
+        let mut groups = vec![Vec::new(); s.h.projects.list.len()];
+        let mut recent = Vec::new();
+        for i in visible {
+            if let Some(&group) = owner.get(s.h.sessions[i].id.as_str()) {
+                groups[group].push(i);
+            } else {
+                recent.push(i);
+            }
+        }
+        for (i, group) in groups.into_iter().enumerate().filter(|(_, group)| !group.is_empty()) {
+            out.push(Entry::Project(i));
+            if !s.collapsed_projects.contains(&s.h.projects.list[i].id) {
+                out.extend(group.into_iter().map(Entry::ProjectChat));
+            }
+        }
+        if !recent.is_empty() {
+            out.push(Entry::Heading("Recent".into()));
+            out.extend(recent.into_iter().map(Entry::Chat));
+        }
         out.push(Entry::ArchiveFolder { count: visible_archived.len(), open: s.archive_open });
         if s.archive_open {
             if visible_archived.is_empty() {
@@ -1205,11 +1255,7 @@ fn entries(s: &State) -> Vec<Entry> {
             } else {
                 out.extend(visible_archived.into_iter().map(Entry::ArchivedChat));
             }
-            if !visible.is_empty() {
-                out.push(Entry::Heading("Chats".into()));
-            }
         }
-        out.extend(visible.into_iter().map(Entry::Chat));
     } else {
         out.extend(visible.iter().copied().map(Entry::Chat));
         if !visible_archived.is_empty() {
@@ -1237,14 +1283,15 @@ fn entry_key(s: &State, e: &Entry) -> String {
     match e {
         Entry::ArchiveFolder { .. } => "folder:archive".into(),
         Entry::ArchivedChat(i) => format!("a:{}", s.h.archived_sessions[*i].id),
-        Entry::Chat(i) => format!("s:{}", s.h.sessions[*i].id),
+        Entry::Project(i) => format!("project:{}", s.h.projects.list[*i].id),
+        Entry::ProjectChat(i) | Entry::Chat(i) => format!("s:{}", s.h.sessions[*i].id),
         Entry::Heading(t) => format!("h:{t}"),
         Entry::Hit(i) => format!("hit:{}", s.h.search_hits[*i].id),
     }
 }
 
 fn chat_sidebar_row(s: &State, r: &hermes::SessionRow, indented: bool, k: &Kit, dark: bool) -> El {
-    let subtitle = when(s.h.last_activity(r));
+    let subtitle = if cfg!(target_os = "android") { when(s.h.last_activity(r)) } else { String::new() };
     let selected = s.h.selected.as_deref() == Some(r.id.as_str()) && s.page == Page::Chat;
     // 0: none, 1: needs attention, 2: busy, 3: unread.
     let status = s.h.chats.get(&r.id).map_or(0u8, |c| {
@@ -1263,10 +1310,12 @@ fn chat_sidebar_row(s: &State, r: &hermes::SessionRow, indented: bool, k: &Kit, 
         let (id, rename_id, menu_id) = (r.id.clone(), r.id.clone(), r.id.clone());
         let mut row = SidebarRow::new(r.display_title().to_owned())
             .height(ROW)
-            .subtitle(subtitle.clone())
             .selected(selected)
             .on_select(move |s: &mut State, _| s.open(Some(id.clone())))
             .on_double_click(move |s: &mut State, _| s.start_rename(&rename_id));
+        if cfg!(target_os = "android") {
+            row = row.subtitle(subtitle.clone());
+        }
         if renaming {
             row = row.renaming(
                 &s.rename,
@@ -1290,18 +1339,40 @@ fn chat_sidebar_row(s: &State, r: &hermes::SessionRow, indented: bool, k: &Kit, 
             s.msg_menu = None;
             s.menu = Some((menu_id.clone(), p));
         });
-        if indented { col().w_full().pl(12.0).child(el_row) } else { el_row }
+        if indented {
+            rune::row().w_full().pl(15.0).gap(7.0)
+                .child(el().w(1.0).h(ROW).fill(if selected { k.c.icon_accent } else { k.c.border_base }))
+                .child(el().grow(1.0).min_w(0.0).child(el_row))
+        } else {
+            el_row
+        }
     };
     if renaming {
         build()
     } else {
-        memo(format!("row/{}/{indented}", r.id), (r.display_title(), &subtitle, selected, status, dark), build)
+        memo(format!("row/{}/{indented}", r.id), (r.display_title(), &subtitle, selected, status, dark, &s.cfg.accent), build)
     }
 }
 
 fn entry_row(s: &State, e: &Entry, k: &Kit, dark: bool) -> El {
     let c = &k.c;
     match e {
+        Entry::ProjectChat(i) => chat_sidebar_row(s, &s.h.sessions[*i], true, k, dark),
+        Entry::Project(i) => {
+            let project = &s.h.projects.list[*i];
+            let id = project.id.clone();
+            let closed = s.collapsed_projects.contains(&id);
+            SidebarRow::new(project.name.clone())
+                .height(ROW)
+                .icon(&FOLDER)
+                .trailing(rune::icon(if closed { &rune_kit::glyphs::CHEVRON_RIGHT } else { &CHEVRON_DOWN }, 12.0).color(c.icon_accent))
+                .on_select(move |s: &mut State, _| {
+                    if !s.collapsed_projects.remove(&id) {
+                        s.collapsed_projects.insert(id.clone());
+                    }
+                })
+                .build(k)
+        }
         Entry::ArchiveFolder { count, open } => {
             let arrow = rune::icon(&rune_kit::glyphs::CHEVRON_RIGHT, 11.0)
                 .key("archive-folder-arrow")
@@ -1355,6 +1426,25 @@ fn entry_row(s: &State, e: &Entry, k: &Kit, dark: bool) -> El {
     }
 }
 
+fn sidebar_toggle(k: &Kit, open: bool) -> El {
+    static PANEL: rune::Icon = rune::Icon {
+        name: "gyr-panel",
+        view: 16.0,
+        body: r#"<path d="M3 2.5h10q1.5 0 1.5 1.5v8q0 1.5-1.5 1.5H3q-1.5 0-1.5-1.5V4q0-1.5 1.5-1.5ZM6 2.5v11" stroke="currentColor" stroke-width="1.2" fill="none"/>"#,
+    };
+    let label = if open { "Hide sidebar" } else { "Show sidebar" };
+    IconButton::new(&PANEL)
+        .variant(IconButtonVariant::Ghost)
+        .label(label)
+        .help(label)
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            tx.animated();
+            s.sidebar.toggle();
+        })
+        .build(k)
+        .key(if open { "collapse-sidebar" } else { "expand-sidebar" })
+}
+
 fn sidebar(s: &State, k: &Kit, dark: bool) -> El {
     let c = &k.c;
     let new_chat = SidebarRow::new("New chat")
@@ -1374,7 +1464,7 @@ fn sidebar(s: &State, k: &Kit, dark: bool) -> El {
         .build(k)
         .key("scheduled");
     let projects = SidebarRow::new("Projects")
-        .icon(&SPARK)
+        .icon(&FOLDER)
         .height(SHORT_ROW)
         .selected(s.page == Page::Projects)
         .on_select(|s: &mut State, _| s.open_projects())
@@ -1388,7 +1478,7 @@ fn sidebar(s: &State, k: &Kit, dark: bool) -> El {
         .build(k)
         .key("skills");
     let filter = TextInput::new(&s.filter)
-        .placeholder("Search chats")
+        .placeholder(if s.narrow.get() { "Search chats" } else { "Search chats   Ctrl+K" })
         .width(None)
         .leading_icon(&rune_kit::glyphs::SEARCH)
         .clear_button()
@@ -1400,32 +1490,39 @@ fn sidebar(s: &State, k: &Kit, dark: bool) -> El {
         .build(k)
         .key("filter");
 
-    // Settings; a dot when the connection is down, whose details are on that page.
-    let dot = match &s.h.conn {
-        Conn::Connected => None,
-        Conn::Connecting { .. } => Some(c.warning.icon),
-        Conn::Failed(_) => Some(c.danger.icon),
-        Conn::Idle => Some(c.text_faint),
+    let (status, color) = match &s.h.conn {
+        Conn::Connected => ("Connected", c.icon_accent),
+        Conn::Connecting { .. } => ("Connecting", c.warning.icon),
+        Conn::Failed(_) => ("Connection failed", c.danger.icon),
+        Conn::Idle => ("Offline", c.text_faint),
     };
-    let mut footer = SidebarRow::new("Settings")
+    let footer = SidebarRow::new("Settings")
         .icon(&GEAR)
-        .height(SHORT_ROW)
+        .height(46.0)
+        .subtitle(status)
+        .trailing(el().size(8.0, 8.0).radius(4.0).fill(color))
         .selected(s.page == Page::Settings)
-        .on_select(|s: &mut State, _| s.open_settings());
-    if let Some(dot) = dot {
-        footer = footer.trailing(el().size(8.0, 8.0).radius(4.0).fill(dot));
-    }
-    let footer = footer.build(k).key("settings");
+        .on_select(|s: &mut State, _| s.open_settings())
+        .build(k)
+        .key("settings");
 
+    let mut wordmark = k.ty.body_medium;
+    wordmark.size = 19.0;
+    let brand = row().w_full().h(38.0).px(8.0).gap(8.0).center_y()
+        .child(rune::icon(&GYR_MARK, 24.0).color(c.icon_accent))
+        .child(text("Gyr").font(wordmark).color(c.text_base).grow(1.0))
+        .children((!s.narrow.get()).then(|| sidebar_toggle(k, true)))
+        .key("gyr-brand");
     let list = Rc::new(entries(s));
     let mut sb = Sidebar::new()
         .label("Chats")
-        .header_gap(6.0)
-        .header(new_chat)
-        .header(scheduled)
+        .header_gap(3.0)
+        .header(brand)
+        .header(col().w_full().pb(6.0).child(new_chat.fill(c.layer_01).border(1.0, c.border_base).radius(9.0)))
         .header(projects)
+        .header(scheduled)
         .header(skills)
-        .header(filter)
+        .header(col().w_full().pt(9.0).child(filter))
         .row_height(ROW);
     if let Some(t) = &s.h.toast {
         sb = sb.footer(toast(t, k));
@@ -1456,6 +1553,12 @@ fn sidebar(s: &State, k: &Kit, dark: bool) -> El {
     )
     .build(k)
 }
+
+static GYR_MARK: rune::Icon = rune::Icon {
+    name: "gyr-mark",
+    view: 32.0,
+    body: r#"<path fill="currentColor" d="M13 1 1 12l11 12 1.7-5L6.5 12 13 6ZM19 1l12 11-11 12-1.7-5 7.2-7L19 6ZM16 8l2 2-1 5 2.2 9.2L16 31l-3.2-6.8L15 15l-1-5Z"/>"#,
+};
 
 static CLOCK: rune::Icon = rune::Icon {
     name: "gyr-clock",
@@ -2106,6 +2209,16 @@ fn message(s: &State, key: &str, chat: &Chat, i: usize, ends: &Ends, k: &Kit, da
         Item::Assistant { streaming: false, .. } => col().w_full().child(item_view(key, i, item, &s.downloads, s.downloads_rev, k, dark, !touch)),
         _ => return item_view(key, i, item, &s.downloads, s.downloads_rev, k, dark, !touch),
     };
+    let wrapper = if matches!(item, Item::Assistant { .. })
+        && (i == 0 || matches!(chat.items[i - 1], Item::User { .. })) {
+        col().w_full().gap(8.0)
+            .child(row().center_y().gap(7.0)
+                .child(rune::icon(&GYR_MARK, 20.0).color(k.c.icon_accent))
+                .child(text("Gyr").font(k.ty.ui_medium).color(k.c.text_base)))
+            .child(wrapper)
+    } else {
+        wrapper
+    };
     let (k1, k2) = (key.to_owned(), key.to_owned());
     let mut wrapper = wrapper.key(format!("msg/{key}/{i}")).on_secondary_press(move |s: &mut State, p, _| {
         s.menu = None;
@@ -2585,8 +2698,7 @@ fn tool_group(s: &State, key: &str, chat: &Chat, start: usize, end: usize, k: &K
     let (pose, friendly) = mascot::tool_run_summary(&visible_tools);
 
     let header = if open {
-        // Reserve 38px height above the card so the 48x48 Sitting sprite's seat lands flush on the border
-        // while her dangling legs hang over y=38..46.
+        // Leave room for the expanded activity glyph.
         row()
             .key(format!("{id}/head"))
             .w_full()
@@ -2599,7 +2711,9 @@ fn tool_group(s: &State, key: &str, chat: &Chat, start: usize, end: usize, k: &K
         let mark = if running {
             mascot::sprite(pose, dark, 40.0)
         } else {
-            row().size(14.0, 14.0).center().child(el().size(6.0, 6.0).radius(3.0).fill(c.text_faint))
+            row().gap(2.0).center_y().children([6.0, 14.0, 10.0, 5.0].into_iter().map(|h| {
+                el().size(2.5, h).radius(1.25).fill(c.icon_accent)
+            }))
         };
         row()
             .key(format!("{id}/head"))
@@ -2736,7 +2850,7 @@ fn land_trigger(chat: &str, target: String) -> El {
     })
 }
 
-fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -> El {
+fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool) -> El {
     let c = &k.c;
     let key = s.h.selected.clone().unwrap_or_default();
     let chat = s.h.current();
@@ -2813,12 +2927,15 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
             }
         }
         _ => {
-            let hint = if s.h.selected.is_none() { "Start a new chat with Gyr" } else { "This chat is empty" };
+            let hint = if s.h.selected.is_none() { "What can I help with?" } else { "This chat is empty" };
             body = body.child(col().w_full().items_center().pt(120.0).gap(6.0).child(
                 text(hint).font(k.ty.body).color(c.text_muted),
             ));
         }
     }
+    // Keep the composer mounted as a draft becomes the first turn of a conversation.
+    let welcome = !s.narrow.get() && s.h.selected.is_none() && s.h.conn == Conn::Connected
+        && chat.is_none_or(|c| c.items.is_empty() && !c.running && !c.loading);
     let transcript = col()
         .key(format!("transcript/{key}"))
         .w_full()
@@ -2971,7 +3088,7 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
         .on_press(|s: &mut State, tx: &mut Tx| s.pick_attachments(tx))
         .build(k)
         .key("attach");
-    let mut bar = row().w_full().center_y().gap(6.0).child(clip).child(model_picker(s, k, layer)).child(el().grow(1.0));
+    let mut bar = row().w_full().center_y().gap(6.0).child(clip).child(model_picker(s, k)).child(el().grow(1.0));
     if let Some(m) = chat.and_then(|c| context_meter(c, k)) {
         bar = bar.child(m);
     }
@@ -2982,9 +3099,9 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
         .px(12.0)
         .pt(10.0)
         .pb(8.0)
-        .radius(14.0)
+        .radius(17.0)
         .fill(c.layer_01)
-        .border(1.0, if s.composer.focused { c.text_faint } else { c.border_base })
+        .border(1.0, if s.composer.focused { c.border_focus } else { c.border_base })
         .children(attachment_chips(s, k))
         // Inset so the text lines up with the model button's label below it.
         .child(col().w_full().pl(2.0).child(editor))
@@ -3003,12 +3120,20 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
                 s.focus_composer();
             }
         })
-        .child(transcript)
+        .child(if welcome {
+            let mut heading = k.ty.body_medium;
+            heading.size = 24.0;
+            heading.line_height = 32.0;
+            col().w_full().grow(1.0).min_h(0.0).justify_end().items_center().gap(14.0).pb(22.0)
+                .child(rune::icon(&GYR_MARK, 40.0).color(c.icon_accent))
+                .child(text("What can I help with?").font(heading).color(c.text_base))
+                .key("welcome")
+        } else { transcript })
         .child(
             row().w_full().justify_center().px(side).pb(16.0).pt(4.0).child(
                 col()
                     .w_full()
-                    .max_w(780.0)
+                    .max_w(if welcome { 640.0 } else { 780.0 - side * 2.0 })
                     .gap(6.0)
                     .children(chat.and_then(|c| progress(s, &key, c, k)))
                     .children(chat.and_then(|c| btw_panel(s, &key, c, k)))
@@ -3017,6 +3142,7 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
                     .child(composer),
             ),
         )
+        .children(welcome.then(|| el().grow(1.15)))
         // Files dropped on the chat (desktop) go with the next message.
         .on_drop_files(|s: &mut State, paths: &[std::path::PathBuf], _| {
             for p in paths {
@@ -3402,7 +3528,7 @@ fn slash_list(s: &State, k: &Kit) -> Option<El> {
 
 /// The composer's model button and its menu: every model of every provider the backend has
 /// credentials for, grouped by provider, the chat's current one checked.
-fn model_picker(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+fn model_picker(s: &State, k: &Kit) -> El {
     let c = &k.c;
     let current = s.h.current_model();
     let label = match &current {
@@ -3412,65 +3538,88 @@ fn model_picker(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     };
     // A long model id gives way (ellipsis) so the send button stays on the bar.
     let shown = label.clone();
-    let trigger = Button::new(label)
+    Button::new(label)
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
         .label_with(move |font, ink| text(shown).key("model-label").font(font).color(ink).truncate().shrink())
         .trailing(rune::icon(&CHEVRON_DOWN, 12.0).color(c.text_faint))
-        .expanded(s.model_menu)
+        .expanded(s.choosing_model)
         .help("Model for this chat")
         .on_press(|s: &mut State| {
-            s.model_menu = !s.model_menu;
-            if s.model_menu && (!s.h.models.loaded || s.h.models.error.is_some()) {
+            s.choosing_model = true;
+            s.picker_filter = TextEdit::new("");
+            s.picker_filter.focused = !s.narrow.get();
+            if !s.h.models.loaded || s.h.models.error.is_some() {
                 s.h.load_models();
             }
         })
         .build(k)
-        .shrink();
-    let mut menu = rune_kit::Menu::new("model").trigger(trigger).open(s.model_menu).placement(rune_kit::Placement::TopStart).min_width(260.0).max_width(380.0);
+        .shrink()
+}
+
+fn model_selection_page(s: &State, k: &Kit) -> El {
+    let current = s.h.current_model();
     let m = &s.h.models;
     let visible = s.cfg.visible_providers(&m.providers);
+    let mut list = col().w_full().gap(4.0);
     if let Some(e) = &m.error {
-        menu = menu.item(MenuItem::new("Couldn't load the models").description(e.clone()).disabled(true)).item(
-            MenuItem::new("Try again").on_select(|s: &mut State| {
-                s.h.load_models();
-            }),
-        );
+        list = list.child(text(e.clone()).font(k.ty.ui).color(k.c.danger.fg).wrap())
+            .child(Button::new("Try again").on_press(|s: &mut State| s.h.load_models()).build(k));
     } else if m.loading || !m.loaded {
-        menu = menu.item(MenuItem::new("Loading models…").disabled(true));
-    } else if m.providers.is_empty() {
-        menu = menu.item(
-            MenuItem::new("No providers set up")
-                .description("Click to add a provider")
-                .on_select(|s: &mut State| s.open_providers_dialog()),
-        );
+        list = list.child(text("Loading models…").font(k.ty.ui).color(k.c.text_muted));
     } else if visible.is_empty() {
-        menu = menu.item(
-            MenuItem::new("All models are hidden")
-                .description("Click to choose visible models")
-                .on_select(|s: &mut State| s.open_models_dialog(None)),
-        );
+        let message = if m.providers.is_empty() { "No providers set up" } else { "All models are hidden" };
+        list = list.child(text(message).font(k.ty.ui).color(k.c.text_muted));
     }
+    let query = s.picker_filter.text.trim().to_lowercase();
+    let mut found = false;
     for p in &visible {
-        menu = menu.group_label(if p.name.is_empty() { p.slug.clone() } else { p.name.clone() });
-        for model in &p.models {
+        let name = if p.name.is_empty() { &p.slug } else { &p.name };
+        let provider_match = query.is_empty() || name.to_lowercase().contains(&query) || p.slug.to_lowercase().contains(&query);
+        let mut matches = p.models.iter().filter(|m| provider_match || m.to_lowercase().contains(&query)).peekable();
+        if matches.peek().is_none() {
+            continue;
+        }
+        found = true;
+        list = list.child(text(name.clone()).font(k.ty.small_medium).color(k.c.text_muted).pt(12.0));
+        for model in matches {
             let on = current.as_ref().is_some_and(|(cp, cm)| cm == model && (cp.is_empty() || *cp == p.slug));
             let (slug, model) = (p.slug.clone(), model.clone());
-            menu = menu.item(MenuItem::new(model.clone()).key(format!("model-{slug}-{model}")).checked(on).on_select(move |s: &mut State| {
-                s.model_menu = false;
-                s.h.pick_model(&slug, &model);
-                s.sync_toast_timer();
-            }));
+            let key = format!("model-{slug}-{model}");
+            list = list.child(SidebarRow::new(model.clone()).height(SHORT_ROW).selected(on)
+                .on_select(move |s: &mut State, _| {
+                    s.choosing_model = false;
+                    s.h.pick_model(&slug, &model);
+                    s.sync_toast_timer();
+                    s.focus_composer();
+                }).build(k).key(key));
         }
     }
-    if m.loaded && !m.providers.is_empty() && !visible.is_empty() {
-        menu = menu.item(
-            MenuItem::new("Manage models…")
-                .key("model-menu-manage")
-                .on_select(|s: &mut State| s.open_models_dialog(None)),
-        );
+    if !found && !visible.is_empty() && m.loaded && !m.loading && m.error.is_none() {
+        list = list.child(text("No matching models").font(k.ty.ui).color(k.c.text_muted).py(12.0));
     }
-    menu.on_close(|s: &mut State| s.model_menu = false).build(k, layer).shrink()
+    let filter = TextInput::new(&s.picker_filter)
+        .placeholder("Search models or providers")
+        .width(None)
+        .leading_icon(&rune_kit::glyphs::SEARCH)
+        .clear_button()
+        .on_edit(|s: &mut State| &mut s.picker_filter)
+        .build(k)
+        .key("picker-search");
+    let content = col().w_full().grow(1.0).min_h(0.0).gap(10.0)
+        .child(filter)
+        .children(current.map(|(_, model)| row().w_full().center_y().gap(8.0)
+            .child(text("Current model").font(k.ty.small).color(k.c.text_muted))
+            .child(text(model).key("model-label").font(k.ty.ui_medium).color(k.c.text_base).truncate().shrink())))
+        .child(col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(list));
+    let footer = row().w_full().gap(8.0)
+        .child(Button::new(if m.providers.is_empty() { "Add provider" } else { "Manage models" })
+            .on_press(|s: &mut State| {
+                if s.h.models.providers.is_empty() { s.open_providers_page() } else { s.open_models_page(None) }
+            }).build(k).key("model-menu-manage"))
+        .child(el().grow(1.0))
+        .child(Button::new("Back to chat").on_press(|s: &mut State| s.close_detail()).build(k));
+    detail_panel("model-selection", content, footer)
 }
 
 static ARROW_UP: rune::Icon = rune::Icon {
@@ -3688,6 +3837,9 @@ fn cron_card(s: &State, job: &hermes::CronJob, runs: &[&hermes::SessionRow], k: 
     if !summary.is_empty() {
         when.push(summary);
     }
+    if job.cooldown_seconds > 0 {
+        when.push(format!("cooldown {}s", job.cooldown_seconds));
+    }
     if job.enabled && !job.next_run.is_empty() {
         when.push(format!("next {}", short_time(&job.next_run)));
     } else if !job.last_run.is_empty() {
@@ -3799,9 +3951,9 @@ fn cron_history_matches_date(started_at: f64, filter: CronHistoryDate) -> bool {
     }
 }
 
-fn cron_history_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
-    let Some(job_id) = s.cron_history_job.as_deref() else { return };
-    let Some(job) = s.h.cron.jobs.iter().find(|j| j.id == job_id) else { return };
+fn cron_history_page(s: &State, k: &Kit) -> Option<El> {
+    let job_id = s.cron_history_job.as_deref()?;
+    let job = s.h.cron.jobs.iter().find(|j| j.id == job_id)?;
     let c = &k.c;
     let title = if job.name.trim().is_empty() { job.id.clone() } else { job.name.clone() };
 
@@ -3892,6 +4044,7 @@ fn cron_history_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .shrink()
         .min_h(0.0)
         .gap(10.0)
+        .child(text(title).font(k.ty.body_medium).color(c.text_base).truncate())
         .child(date_bar)
         .child(
             col()
@@ -3917,16 +4070,15 @@ fn cron_history_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 .key("cron-history-close"),
         );
 
-    Dialog::new("cron-history-dialog", &title)
-        .description("Run history for this automation.")
-        .open(true)
-        .width(560.0)
-        .height(520.0)
-        .body_padded(true)
-        .on_close(|s: &mut State| s.cron_history_job = None)
-        .child(body)
-        .footer(footer)
-        .build(k, layer);
+    Some(detail_panel("cron-history", body, footer))
+}
+
+/// Keep secondary views inside the split pane so the navigation stays usable.
+fn detail_panel(key: &'static str, body: El, footer: El) -> El {
+    col().key(key).w_full().h_full().min_h(0.0).items_center().padding(16.0)
+        .child(col().w_full().max_w(800.0).h_full().min_h(0.0).gap(16.0)
+            .child(body)
+            .child(footer))
 }
 
 // ------------------------------------------------------------------------------------ projects
@@ -3934,13 +4086,15 @@ fn cron_history_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
 fn projects_page(s: &State, k: &Kit) -> El {
     let c = &k.c;
     let pr = &s.h.projects;
-    let mut body = col().w_full().gap(12.0).max_w(900.0);
+    let count = pr.list.len();
+    let mut body = col().w_full().gap(14.0).max_w(780.0)
+        .px(if s.narrow.get() { 12.0 } else { 24.0 }).py(20.0);
 
     let head = row()
         .w_full()
         .items_center()
         .gap(8.0)
-        .child(text("Projects").font(k.ty.ui_medium).color(c.text_muted).grow(1.0))
+        .child(text(if count == 1 { "1 project".into() } else { format!("{count} projects") }).font(k.ty.small_medium).color(c.text_muted).grow(1.0).shrink().truncate())
         .child(
             Button::new(if pr.show_archived { "Hide archived" } else { "Show archived" })
                 .variant(ButtonVariant::Ghost)
@@ -3983,17 +4137,10 @@ fn projects_page(s: &State, k: &Kit) -> El {
         );
     } else {
         for p in &pr.list {
-            let pid_archive = p.id.clone();
             let is_arch = p.archived;
             let pid_chat = p.id.clone();
-            let pid_pause = p.id.clone();
-            let pid_active = p.id.clone();
-            let pid_done = p.id.clone();
-            let desc_text = if p.description.is_empty() {
-                "No description yet".to_owned()
-            } else {
-                p.description.clone()
-            };
+            let managing = s.managing_project.as_ref() == Some(&p.id);
+            let pid = p.id.clone();
             let status_label = if p.archived {
                 "archived".to_owned()
             } else {
@@ -4013,8 +4160,29 @@ fn projects_page(s: &State, k: &Kit) -> El {
                 .w_full()
                 .items_center()
                 .gap(8.0)
-                .child(text(p.name.clone()).font(k.ty.ui_medium).color(c.text_muted).grow(1.0))
+                .child(rune::icon(&FOLDER, 17.0).color(c.icon_accent))
+                .child(text(p.name.clone()).font(k.ty.body_medium).color(c.text_base).grow(1.0).shrink().wrap())
                 .child(text(status_label).font(k.ty.small).color(c.text_muted))
+                .child(
+                    Button::new(if managing { "Done" } else { "Manage" })
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State| {
+                            s.managing_project = (!managing).then(|| pid.clone());
+                        })
+                        .build(k)
+                        .key(format!("manage-project/{}", p.id)),
+                );
+            card = card.child(top);
+            if !p.description.is_empty() {
+                card = card.child(text(p.description.clone()).font(k.ty.ui).color(c.text_muted).wrap().selectable(true));
+            }
+            if managing && !p.folder.is_empty() {
+                card = card.child(text(p.folder.clone()).font(k.ty.small).color(c.text_faint).wrap().selectable(true));
+            }
+            let mut convs = col().w_full().gap(2.0).pt(4.0);
+            convs = convs.child(row().w_full().center_y()
+                .child(text(format!("Conversations ({})", p.session_ids.len())).font(k.ty.small_medium).color(c.text_muted).grow(1.0))
                 .child(
                     Button::new("+ New chat")
                         .variant(ButtonVariant::Ghost)
@@ -4025,107 +4193,61 @@ fn projects_page(s: &State, k: &Kit) -> El {
                         })
                         .build(k),
                 )
-                .child(
-                    Button::new(if is_arch { "Unarchive" } else { "Archive" })
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut State| {
-                            s.h.project_update(&pid_archive, None, None, None, Some(!is_arch));
-                        })
-                        .build(k),
-                );
-            card = card.child(top);
-
-            card = card.child(text(desc_text).font(k.ty.small).color(c.text_muted).wrap().selectable(true));
-            card = card.child(text(format!("Folder: {}", p.folder)).font(k.ty.small).color(c.text_faint).wrap().selectable(true));
-
-            let status_bar = row()
-                .w_full()
-                .items_center()
-                .gap(6.0)
-                .child(
-                    Button::new("Active")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut State| {
-                            s.h.project_update(&pid_active, None, None, Some("active"), Some(false));
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new("Paused")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut State| {
-                            s.h.project_update(&pid_pause, None, None, Some("paused"), None);
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new("Completed")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut State| {
-                            s.h.project_update(&pid_done, None, None, Some("completed"), None);
-                        })
-                        .build(k),
-                );
-            card = card.child(status_bar);
-
-            if !p.session_ids.is_empty() {
-                let mut convs = col().w_full().gap(4.0).pt(4.0);
-                convs = convs.child(text("Conversations").font(k.ty.small).color(c.text_faint));
-                for sid in &p.session_ids {
-                    let sid_open = sid.clone();
-                    let sid_rm = sid.clone();
-                    let pid_rm = p.id.clone();
-                    let title = s
-                        .h
-                        .sessions
-                        .iter()
-                        .find(|sess| sess.id == *sid)
-                        .map(|sess| {
-                            if sess.title.is_empty() {
-                                sid.clone()
-                            } else {
-                                sess.title.clone()
-                            }
-                        })
-                        .unwrap_or_else(|| sid.clone());
-                    convs = convs.child(
-                        row()
-                            .w_full()
-                            .items_center()
-                            .gap(6.0)
-                            .child(
-                                Button::new(title)
-                                    .variant(ButtonVariant::Ghost)
-                                    .control_size(ControlSize::Small)
-                                    .on_press(move |s: &mut State| {
-                                        s.h.select(Some(sid_open.clone()));
-                                        s.page = Page::Chat;
-                                    })
-                                    .build(k),
-                            )
-                            .child(
-                                Button::new("Remove")
-                                    .variant(ButtonVariant::Ghost)
-                                    .control_size(ControlSize::Small)
-                                    .on_press(move |s: &mut State| {
-                                        s.h.project_remove_session(&pid_rm, &sid_rm);
-                                    })
-                                    .build(k),
-                            ),
+            );
+            if managing {
+                let mut actions = row().w_full().items_center().flex_wrap().gap(6.0);
+                for (label, status) in [("Active", "active"), ("Paused", "paused"), ("Completed", "completed")] {
+                    let id = p.id.clone();
+                    let selected = !is_arch && p.status == status;
+                    actions = actions.child(
+                        Button::new(label)
+                            .variant(if selected { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut State| {
+                                let unarchive = (status == "active").then_some(false);
+                                s.h.project_update(&id, None, None, Some(status), unarchive);
+                            })
+                            .build(k),
                     );
                 }
-                card = card.child(convs);
+                let id = p.id.clone();
+                let archive = Button::new(if is_arch { "Unarchive" } else { "Archive" })
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State| s.h.project_update(&id, None, None, None, Some(!is_arch)))
+                    .build(k);
+                card = card.child(actions.child(archive));
             }
 
+            for sid in &p.session_ids {
+                let sid_open = sid.clone();
+                let sid_rm = sid.clone();
+                let pid_rm = p.id.clone();
+                let title = s.h.row(sid).map(|r| r.display_title().to_owned()).unwrap_or_else(|| sid.clone());
+                let open = SidebarRow::new(title)
+                    .height(SHORT_ROW)
+                    .on_select(move |s: &mut State, _| s.open(Some(sid_open.clone())))
+                    .build(k);
+                let mut line = row().w_full().center_y().gap(6.0)
+                    .child(col().grow(1.0).min_w(0.0).child(open));
+                if managing {
+                    line = line.child(
+                        Button::new("Remove")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut State| s.h.project_remove_session(&pid_rm, &sid_rm))
+                            .build(k),
+                    );
+                }
+                convs = convs.child(line.key(format!("project-chat/{}/{sid}", p.id)));
+            }
+            card = card.child(convs);
             body = body.child(card.key(format!("project-{}", p.id)));
         }
     }
 
-    body.w_full().h_full().px(20.0).py(18.0)
+    col().key("projects-body").w_full().h_full().min_h(0.0).items_center()
+        .scroll(ScrollSpec { stick_bottom: false }).child(body)
 }
 
 // ------------------------------------------------------------------------------------ skills
@@ -4683,24 +4805,19 @@ fn settings_page(s: &State, k: &Kit) -> El {
     let show_push = s.h.can_push() && s.h.conn == Conn::Connected;
     let connection = settings_section(k, "Connection", connection_section(s, k));
     let appearance = settings_section(k, "Appearance", appearance_section(s, k));
-    let models = settings_section(k, "Chat model selector", models_section(s, k));
-
-    let content = if narrow {
-        let mut one = col().w_full().max_w(640.0).gap(24.0).child(connection).child(appearance);
-        if show_push {
-            one = one.child(settings_section(k, "Notifications", notifications_section(s, k)));
-        }
-        one.child(models)
+    let models = settings_section(k, "Models and providers", models_section(s, k));
+    let mut content = col().w_full().max_w(680.0).gap(20.0);
+    // Put setup first until connected. Once online, everyday preferences come first.
+    content = if s.h.conn == Conn::Connected {
+        content.child(appearance).child(models).child(connection)
     } else {
-        let mut left = col().grow(1.0).min_w(0.0).gap(24.0).child(connection).child(appearance);
-        if show_push {
-            left = left.child(settings_section(k, "Notifications", notifications_section(s, k)));
-        }
-        let right = col().grow(1.0).min_w(0.0).gap(24.0).child(models);
-        row().w_full().max_w(1080.0).gap(24.0).items_start().child(left).child(right)
+        content.child(connection).child(appearance).child(models)
     };
+    if show_push {
+        content = content.child(settings_section(k, "Notifications", notifications_section(s, k)));
+    }
 
-    let (px, py) = if narrow { (14.0, 20.0) } else { (28.0, 32.0) };
+    let (px, py) = if narrow { (14.0, 16.0) } else { (24.0, 20.0) };
     // Scrolls: on a phone the form outgrows the screen, more so above the soft keyboard.
     col()
         .key("settings-body")
@@ -4718,11 +4835,11 @@ fn settings_section(k: &Kit, title: &str, body: El) -> El {
     col()
         .w_full()
         .gap(8.0)
-        .child(text(title.to_owned()).font(k.ty.small_medium).color(c.text_muted).px(4.0))
+        .child(text(title.to_owned()).font(k.ty.ui_medium).color(c.text_base).px(2.0))
         .child(col().w_full().gap(8.0).padding(16.0).radius(10.0).fill(c.layer_01).border(1.0, c.border_base).child(body))
 }
 
-/// Compact Settings summary card for chat model visibility; opens the searchable popup dialog.
+/// Compact Settings summary card for chat model visibility; opens the searchable panel.
 fn models_section(s: &State, k: &Kit) -> El {
     let c = &k.c;
     let m = &s.h.models;
@@ -4794,7 +4911,7 @@ fn models_section(s: &State, k: &Kit) -> El {
                     Button::new("Add a provider…")
                         .variant(ButtonVariant::Contrast)
                         .control_size(ControlSize::Small)
-                        .on_press(|s: &mut State| s.open_providers_dialog())
+                        .on_press(|s: &mut State| s.open_providers_page())
                         .build(k)
                         .key("models-providers"),
                 ),
@@ -4810,7 +4927,7 @@ fn models_section(s: &State, k: &Kit) -> El {
             Button::new(format!("{pname} {visible_in_prov}/{}", p.models.len()))
                 .variant(if visible_in_prov > 0 { ButtonVariant::Neutral } else { ButtonVariant::Ghost })
                 .control_size(ControlSize::Small)
-                .on_press(move |s: &mut State| s.open_models_dialog(Some(slug.clone())))
+                .on_press(move |s: &mut State| s.open_models_page(Some(slug.clone())))
                 .build(k)
                 .key(format!("models-pill-{}", p.slug)),
         );
@@ -4826,7 +4943,7 @@ fn models_section(s: &State, k: &Kit) -> El {
             Button::new("Manage models…")
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Small)
-                .on_press(|s: &mut State| s.open_models_dialog(None))
+                .on_press(|s: &mut State| s.open_models_page(None))
                 .build(k)
                 .key("models-manage"),
         )
@@ -4834,7 +4951,7 @@ fn models_section(s: &State, k: &Kit) -> El {
             Button::new("Providers")
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
-                .on_press(|s: &mut State| s.open_providers_dialog())
+                .on_press(|s: &mut State| s.open_providers_page())
                 .build(k)
                 .key("models-providers"),
         );
@@ -4854,8 +4971,8 @@ fn models_section(s: &State, k: &Kit) -> El {
     body.child(actions)
 }
 
-/// Searchable, provider-filterable modal popup for managing models AND adding/removing providers.
-fn models_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
+/// Searchable model and provider management in the main pane.
+fn models_page(s: &State, k: &Kit) -> El {
     let c = &k.c;
     let m = &s.h.models;
     let total_models: usize = m.providers.iter().map(|p| p.models.len()).sum();
@@ -4887,11 +5004,11 @@ fn models_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     .key("models-dialog-tab");
 
     let tab_content = match s.models_tab {
-        ModelsTab::Models => models_dialog_models_tab(s, k, total_models, visible_models),
-        ModelsTab::Providers => models_dialog_providers_tab(s, k),
+        ModelsTab::Models => models_tab_content(s, k, total_models, visible_models),
+        ModelsTab::Providers => providers_tab_content(s, k),
     };
 
-    let dialog_body = col()
+    let panel_body = col()
         .w_full()
         .grow(1.0)
         .shrink()
@@ -4933,36 +5050,15 @@ fn models_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         Button::new("Done")
             .variant(ButtonVariant::Contrast)
             .control_size(ControlSize::Small)
-            .on_press(|s: &mut State| {
-                s.models_dialog = false;
-                s.model_filter.focused = false;
-                s.provider_filter.focused = false;
-                s.editing_provider = None;
-                s.confirm_remove_provider = None;
-            })
+            .on_press(|s: &mut State| s.close_detail())
             .build(k)
             .key("models-dialog-done"),
     );
 
-    Dialog::new("models-dialog", "Models & providers")
-        .description("Search and pick visible models, or connect and remove AI providers.")
-        .open(s.models_dialog)
-        .width(660.0)
-        .height(600.0)
-        .body_padded(true)
-        .on_close(|s: &mut State| {
-            s.models_dialog = false;
-            s.model_filter.focused = false;
-            s.provider_filter.focused = false;
-            s.editing_provider = None;
-            s.confirm_remove_provider = None;
-        })
-        .child(dialog_body)
-        .footer(footer)
-        .build(k, layer);
+    detail_panel("models-page", panel_body, footer)
 }
 
-fn models_dialog_models_tab(s: &State, k: &Kit, total_models: usize, visible_models: usize) -> El {
+fn models_tab_content(s: &State, k: &Kit, total_models: usize, visible_models: usize) -> El {
     let c = &k.c;
     let m = &s.h.models;
 
@@ -5206,7 +5302,7 @@ fn models_dialog_models_tab(s: &State, k: &Kit, total_models: usize, visible_mod
         .child(scroll_list)
 }
 
-fn models_dialog_providers_tab(s: &State, k: &Kit) -> El {
+fn providers_tab_content(s: &State, k: &Kit) -> El {
     let c = &k.c;
     let m = &s.h.models;
 
@@ -5664,7 +5760,6 @@ fn appearance_section(s: &State, k: &Kit) -> El {
         rune::ColorScheme::Light => 1,
         rune::ColorScheme::Dark => 2,
     };
-    #[allow(unused_mut)]
     let mut section = col()
         .w_full()
         .gap(10.0)
@@ -5680,6 +5775,20 @@ fn appearance_section(s: &State, k: &Kit) -> El {
                 .build(k)
                 .key("theme"),
         );
+
+    let picked = ACCENTS.iter().position(|(id, ..)| *id == s.cfg.accent).unwrap_or(0);
+    section = section.child(text("Accent").font(k.ty.small_medium).color(k.c.text_muted))
+        .child(row().w_full().gap(6.0).flex_wrap().children(ACCENTS.iter().enumerate().map(|(i, &(id, label, _, _))| {
+            Button::new(label)
+                .variant(if i == picked { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State| {
+                    s.cfg.accent = id.into();
+                    s.save_config();
+                })
+                .build(k)
+                .key(format!("accent-{id}"))
+        })));
 
     #[cfg(target_os = "android")]
     {
@@ -5773,9 +5882,29 @@ const FRAME: f32 = 8.0;
 /// unzoomed, so taps would land off target by the zoom.)
 const TEXT_SCALE: f32 = if cfg!(target_os = "android") { 1.2 } else { 1.0 };
 
-/// The kit, its type scaled by [`TEXT_SCALE`].
-fn kit(dark: bool) -> Kit {
-    let mut k = Kit::neutral(dark);
+const ACCENTS: [(&str, &str, &str, &str); 5] = [
+    ("mint", "Mint", "#00775d", "#56deb3"),
+    ("amber", "Amber", "#a8510b", "#f4b253"),
+    ("ice", "Ice", "#225eca", "#83bcff"),
+    ("crimson", "Crimson", "#b32951", "#fb8299"),
+    ("titanium", "Titanium", "#526176", "#cbd5e1"),
+];
+
+fn kit(dark: bool, name: &str) -> Kit {
+    use rune::color::hex;
+    let (_, _, light, night) = ACCENTS.iter().find(|a| a.0 == name).copied().unwrap_or(ACCENTS[0]);
+    let accent = hex(if dark { night } else { light }).unwrap();
+    let bg = hex(if dark { "#131516" } else { "#fdfefd" }).unwrap();
+    let fg = hex(if dark { "#f0f3f2" } else { "#1a2523" }).unwrap();
+    let mut k = Kit::from_palette(PaletteSeed { bg, fg, accent });
+    k.c.bg_deep = hex(if dark { "#0d1011" } else { "#f2f5f4" }).unwrap();
+    k.c.icon_accent = accent;
+    k.c.text_accent = accent;
+    k.c.border_focus = accent;
+    k.c.pressed = k.alpha(accent, if dark { 0.15 } else { 0.11 });
+    k.c.bg_icon_button_contrast = accent;
+    k.c.submit_icon = bg;
+    k.c.submit_fg = bg;
     if TEXT_SCALE != 1.0 {
         let t = &mut k.ty;
         for s in [
@@ -5819,9 +5948,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         rune::ColorScheme::Dark => true,
         rune::ColorScheme::System => cx.system_dark(),
     };
-    let k = kit(dark);
-    // Popups (the model picker, the chat menu) mount here, over everything.
-    let mut layer = Vec::new();
+    let k = kit(dark, &s.cfg.accent);
+    let layer = Vec::new();
     let ([top, right, bottom, left], keyboard) = insets(cx);
     let (window_w, window_h) = cx.window_size();
     let narrow = window_w - left - right < NARROW;
@@ -5832,23 +5960,37 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         let list = col().w_full().h_full().fill(k.c.bg_deep).px(12.0).py(FRAME).child(sidebar(s, &k, dark).w_full().h(h));
         return finish(s, cx, &k, list, layer);
     }
-    let main = match s.page {
-        Page::Settings => settings_page(s, &k),
-        Page::Cron => cron_page(s, &k),
-        Page::Skills => skills_page(s, &k),
-        Page::Projects => projects_page(s, &k),
-        Page::Chat => chat_pane(s, &k, dark, cx.hover_none(), &mut layer),
+    let history = if s.page == Page::Cron { cron_history_page(s, &k) } else { None };
+    let detail = s.managing_models || s.choosing_model || history.is_some();
+    let main = match (s.page, history) {
+        _ if s.managing_models => models_page(s, &k),
+        _ if s.choosing_model => model_selection_page(s, &k),
+        (_, Some(panel)) => panel,
+        (Page::Settings, None) => settings_page(s, &k),
+        (Page::Cron, None) => cron_page(s, &k),
+        (Page::Skills, None) => skills_page(s, &k),
+        (Page::Projects, None) => projects_page(s, &k),
+        (Page::Chat, None) => chat_pane(s, &k, dark, cx.hover_none()),
     };
     let title = match s.h.selected.as_deref() {
+        _ if s.managing_models => "Models & providers".into(),
+        _ if s.choosing_model => "Choose model".into(),
+        _ if detail => "Run history".into(),
         _ if s.page == Page::Settings => "Settings".to_owned(),
         _ if s.page == Page::Cron => "Automations".to_owned(),
         _ if s.page == Page::Skills => "Skills".to_owned(),
         _ if s.page == Page::Projects => "Projects".to_owned(),
         None => "New chat".to_owned(),
-        Some(id) => s.h.row(id).map(|r| r.display_title().to_owned()).unwrap_or_else(|| "Chat".into()),
+        Some(id) => {
+            let chat = s.h.row(id).map(|r| r.display_title().to_owned()).unwrap_or_else(|| "Chat".into());
+            match s.h.projects.list.iter().find(|p| !p.archived && p.session_ids.iter().any(|sid| sid == id)) {
+                Some(p) if !narrow => format!("{}   /   {chat}", p.name),
+                _ => chat,
+            }
+        }
     };
-    let mut toolbar = Toolbar::new().title(title);
-    if let Some(r) = s.h.selected.as_deref().and_then(|id| s.h.row(id)).filter(|_| s.page == Page::Chat) {
+    let mut toolbar = Toolbar::new().label(title.clone());
+    if let Some(r) = s.h.selected.as_deref().and_then(|id| s.h.row(id)).filter(|_| s.page == Page::Chat && !detail) {
         let archived = s.h.is_archived(&r.id);
         let id = r.id.clone();
         let archive_btn = IconButton::new(if archived { &UNARCHIVE_ICON } else { &ARCHIVE_ICON })
@@ -5867,17 +6009,40 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(archive_btn),
         );
     }
+    if !narrow {
+        let back = s.page != Page::Chat && !detail;
+        if !s.sidebar.is_open() || back {
+            let mut leading = row().center_y().gap(6.0);
+            if !s.sidebar.is_open() {
+                leading = leading.child(sidebar_toggle(&k, false));
+            }
+            if back {
+                leading = leading.child(
+                    Button::new("Back to chat")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State| s.open(s.h.selected.clone()))
+                        .build(&k)
+                        .key("back-to-chat"),
+                );
+            }
+            toolbar = toolbar.leading(leading);
+        }
+    }
     if narrow {
         // Phone layout, a page: full screen, with a way back to the chat list (as Back does).
         let back = IconButton::new(&rune_kit::glyphs::CHEVRON_LEFT)
-            .label("Chats")
-            .help("Back to chats")
-            .on_press(|s: &mut State| s.list_open = true)
+            .label(if detail { "Back" } else { "Chats" })
+            .help(if detail { "Back" } else { "Back to chats" })
+            .on_press(move |s: &mut State| if detail { s.close_detail() } else { s.list_open = true })
             .build(&k)
             .key("to-list");
-        let page = SplitView::new(main).toolbar(toolbar.leading(back)).frame_inset(FRAME).toolbar_in_panel().build(&k);
+        let page = SplitView::new(main).toolbar(toolbar.title(title).leading(back)).frame_inset(FRAME).toolbar_in_panel().build(&k);
         return finish(s, cx, &k, page, layer);
     }
+    toolbar = toolbar.leading(
+        text(title).key("title").font(k.ty.body_medium).color(k.c.text_base).pl(8.0).truncate().shrink(),
+    );
     let body = SplitView::new(main)
         .sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, {
             // The split view keeps a title-bar strip (TOOLBAR_HEIGHT) atop the sidebar for its
@@ -5923,8 +6088,6 @@ fn finish(s: &State, cx: &mut Cx<State>, k: &Kit, body: El, mut layer: Vec<El>) 
     if let Some(t) = popup(s, cx, k) {
         layer.push(t);
     }
-    models_dialog(s, k, &mut layer);
-    cron_history_dialog(s, k, &mut layer);
     let body = menu
         .on_close(|s: &mut State| {
             s.menu = None;
@@ -6012,21 +6175,33 @@ fn message_menu(s: &State, mut menu: rune_kit::Menu) -> rune_kit::Menu {
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
+    if ev.is_command('k') {
+        if s.narrow.get() {
+            s.list_open = true;
+        } else {
+            s.sidebar.set_open(true);
+        }
+        s.composer.focused = false;
+        s.filter.focused = true;
+        return true;
+    }
     if ev.is_command('n') {
         s.open(None);
         return true;
     }
-    // Escape (Android's Back) first closes whatever is open over the chat: a menu, an edit.
+    // Escape (Android Back) dismisses a context menu before leaving the current panel.
     if ev.key == rune::Key::Escape && ev.mods == rune::Mods::default() {
-        if s.models_dialog {
-            s.models_dialog = false;
-            s.model_filter.focused = false;
-            return true;
-        }
-        if s.menu.is_some() || s.msg_menu.is_some() || s.model_menu {
+        if s.menu.is_some() || s.msg_menu.is_some() {
             s.menu = None;
             s.msg_menu = None;
-            s.model_menu = false;
+            return true;
+        }
+        if s.managing_models || s.cron_history_job.is_some() || s.choosing_model {
+            s.close_detail();
+            return true;
+        }
+        if s.page != Page::Chat && !s.narrow.get() {
+            s.open(s.h.selected.clone());
             return true;
         }
         if s.editing.take().is_some() {
@@ -6061,18 +6236,21 @@ fn new_state(net: Net, cfg: Config) -> State {
         h: Hermes::new(net),
         form: Form::from(&cfg),
         cfg,
-        sidebar: PaneState::new(290.0).range(200.0, 520.0),
+        sidebar: PaneState::new(248.0).range(200.0, 520.0),
         composer,
         filter: TextEdit::new(""),
         archive_open: false,
+        collapsed_projects: HashSet::new(),
+        managing_project: None,
         runs_shown: HashMap::new(),
         cron_history_job: None,
         cron_history_date: CronHistoryDate::All,
         page: Page::Chat,
         menu: None,
         renaming: None,
-        model_menu: false,
-        models_dialog: false,
+        choosing_model: false,
+        picker_filter: TextEdit::new(""),
+        managing_models: false,
         models_tab: ModelsTab::Models,
         model_filter: TextEdit::new(""),
         model_provider_filter: None,
