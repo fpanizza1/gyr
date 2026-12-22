@@ -23,7 +23,11 @@ class GyrPushService : FirebaseMessagingService() {
             "reply", "prompt" -> if (!GyrNotify.foreground) {
                 GyrNotify.show(this, "chat-$session", title, body, chat = session)
             }
-            "cron" -> GyrNotify.show(this, "cron-$id", title, body, job = title)
+            "cron" -> if (session.isNotEmpty()) {
+                GyrNotify.show(this, "cron-$id", title, body, chat = session)
+            } else {
+                GyrNotify.show(this, "cron-$id", title, body, job = title)
+            }
             else -> GyrNotify.show(this, "push-$id", title, body)
         }
     }
