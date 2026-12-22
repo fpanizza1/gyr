@@ -51,6 +51,7 @@ import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-searc
 import { createCodingTools, imageLimits, type ImageProcessor } from "@earendil-works/pi-durable/tools";
 import type { GyrConfig } from "../config.js";
 import { MemoryStore, type MemoryCategory, type MemoryRecord } from "../memory/store.js";
+import { ProjectStore } from "../projects/store.js";
 import {
   buildModelsWithStore,
   completeCheapText,
@@ -510,6 +511,7 @@ export class GyrRuntime {
   readonly credentialStore: GyrCredentialStore;
   readonly vault: SecretVault;
   readonly memory: MemoryStore;
+  readonly projects: ProjectStore;
   readonly skills: SkillStore;
   readonly push: PushService;
   readonly prompts: PromptBroker;
@@ -542,6 +544,7 @@ export class GyrRuntime {
     credentialStore: GyrCredentialStore;
     vault: SecretVault;
     memory: MemoryStore;
+    projects: ProjectStore;
     skills: SkillStore;
     push: PushService;
     prompts: PromptBroker;
@@ -561,6 +564,7 @@ export class GyrRuntime {
     this.credentialStore = deps.credentialStore;
     this.vault = deps.vault;
     this.memory = deps.memory;
+    this.projects = deps.projects;
     this.skills = deps.skills;
     this.push = deps.push;
     this.prompts = deps.prompts;
@@ -629,6 +633,7 @@ export class GyrRuntime {
 
     const vault = new SecretVault(config.dataDir);
     const memory = new MemoryStore(inMemory ? ":memory:" : config.memoryDbPath);
+    const projects = new ProjectStore(inMemory ? ":memory:" : config.projectsDbPath, config.projectsDir);
     const skills = new SkillStore(config.skillsDir, config.skillsRepo);
     const push = new PushService(config.dataDir, config.push.relayUrl);
     const prompts = new PromptBroker();
@@ -772,6 +777,7 @@ export class GyrRuntime {
       credentialStore,
       vault,
       memory,
+      projects,
       skills,
       push,
       prompts,
@@ -834,6 +840,7 @@ export class GyrRuntime {
     await this.harness.close(BACKGROUND_CONTEXT).catch(() => {});
     try {
       this.memory.close();
+      this.projects.close();
     } catch {
       // ignore
     }

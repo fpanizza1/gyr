@@ -103,6 +103,21 @@ export interface CronJob {
   webhook_secret?: string;
 }
 
+export type ProjectStatus = "active" | "paused" | "completed" | "archived";
+
+export interface ProjectRecord {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  status: ProjectStatus;
+  folder: string;
+  archived: boolean;
+  session_ids: string[];
+  created_at: number;
+  updated_at: number;
+}
+
 export interface ServerEvent {
   type: string;
   session_id?: string;

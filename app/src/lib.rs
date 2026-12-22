@@ -214,6 +214,7 @@ pub(crate) enum Page {
     Chat,
     Settings,
     Cron,
+    Projects,
     Skills,
     Market,
 }
@@ -1119,6 +1120,12 @@ impl State {
         self.h.cron_refresh();
     }
 
+    pub(crate) fn open_projects(&mut self) {
+        self.page = Page::Projects;
+        self.list_open = false;
+        self.h.projects_refresh();
+    }
+
     pub(crate) fn open_skills(&mut self) {
         self.page = Page::Skills;
         self.list_open = false;
@@ -1383,6 +1390,13 @@ fn sidebar(s: &State, k: &Kit, dark: bool) -> El {
         .on_select(|s: &mut State, _| s.open_cron())
         .build(k)
         .key("scheduled");
+    let projects = SidebarRow::new("Projects")
+        .icon(&SPARK)
+        .height(SHORT_ROW)
+        .selected(s.page == Page::Projects)
+        .on_select(|s: &mut State, _| s.open_projects())
+        .build(k)
+        .key("projects");
     let skills = SidebarRow::new("Skills")
         .icon(&SPARK)
         .height(SHORT_ROW)
@@ -1433,6 +1447,7 @@ fn sidebar(s: &State, k: &Kit, dark: bool) -> El {
         .header_gap(6.0)
         .header(new_chat)
         .header(scheduled)
+        .header(projects)
         .header(skills)
         .header(market)
         .header(filter)
@@ -3945,6 +3960,205 @@ fn cron_history_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .build(k, layer);
 }
 
+// ------------------------------------------------------------------------------------ projects
+
+fn projects_page(s: &State, k: &Kit) -> El {
+    let c = &k.c;
+    let pr = &s.h.projects;
+    let mut body = col().w_full().gap(12.0).max_w(900.0);
+
+    let head = row()
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .child(text("Projects").font(k.ty.ui_medium).color(c.text_muted).grow(1.0))
+        .child(
+            Button::new(if pr.show_archived { "Hide archived" } else { "Show archived" })
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| {
+                    s.h.projects.show_archived = !s.h.projects.show_archived;
+                    s.h.projects_refresh();
+                })
+                .build(k),
+        )
+        .child(
+            Button::new("Refresh")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.h.projects_refresh())
+                .build(k),
+        );
+    body = body.child(head.key("projects-head"));
+
+    if let Some(ref e) = pr.error {
+        body = body.child(text(e.clone()).font(k.ty.small).color(c.danger.fg).wrap().selectable(true).key("projects-error"));
+    }
+
+    if pr.loading && pr.list.is_empty() {
+        body = body.child(row().w_full().center().py(40.0).child(rune_kit::Spinner::new().build(k)).key("projects-loading"));
+    } else if pr.list.is_empty() {
+        body = body.child(
+            col()
+                .w_full()
+                .items_center()
+                .pt(80.0)
+                .gap(8.0)
+                .child(text("No projects yet").font(k.ty.body).color(c.text_muted))
+                .child(
+                    text("Start a project from any conversation or create one from the server.")
+                        .font(k.ty.small)
+                        .color(c.text_faint),
+                )
+                .key("projects-empty"),
+        );
+    } else {
+        for p in &pr.list {
+            let pid_archive = p.id.clone();
+            let is_arch = p.archived;
+            let pid_chat = p.id.clone();
+            let pid_pause = p.id.clone();
+            let pid_active = p.id.clone();
+            let pid_done = p.id.clone();
+            let desc_text = if p.description.is_empty() {
+                "No description yet".to_owned()
+            } else {
+                p.description.clone()
+            };
+            let status_label = if p.archived {
+                "archived".to_owned()
+            } else {
+                p.status.clone()
+            };
+
+            let mut card = col()
+                .w_full()
+                .gap(8.0)
+                .px(14.0)
+                .py(14.0)
+                .fill(c.layer_01)
+                .border(1.0, c.border_muted)
+                .clip_rounded(10.0);
+
+            let top = row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(text(p.name.clone()).font(k.ty.ui_medium).color(c.text_muted).grow(1.0))
+                .child(text(status_label).font(k.ty.small).color(c.text_muted))
+                .child(
+                    Button::new("+ New chat")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State| {
+                            s.h.project_create_session(&pid_chat, None);
+                            s.page = Page::Chat;
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new(if is_arch { "Unarchive" } else { "Archive" })
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State| {
+                            s.h.project_update(&pid_archive, None, None, None, Some(!is_arch));
+                        })
+                        .build(k),
+                );
+            card = card.child(top);
+
+            card = card.child(text(desc_text).font(k.ty.small).color(c.text_muted).wrap().selectable(true));
+            card = card.child(text(format!("Folder: {}", p.folder)).font(k.ty.small).color(c.text_faint).wrap().selectable(true));
+
+            let status_bar = row()
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(
+                    Button::new("Active")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State| {
+                            s.h.project_update(&pid_active, None, None, Some("active"), Some(false));
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new("Paused")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State| {
+                            s.h.project_update(&pid_pause, None, None, Some("paused"), None);
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new("Completed")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State| {
+                            s.h.project_update(&pid_done, None, None, Some("completed"), None);
+                        })
+                        .build(k),
+                );
+            card = card.child(status_bar);
+
+            if !p.session_ids.is_empty() {
+                let mut convs = col().w_full().gap(4.0).pt(4.0);
+                convs = convs.child(text("Conversations").font(k.ty.small).color(c.text_faint));
+                for sid in &p.session_ids {
+                    let sid_open = sid.clone();
+                    let sid_rm = sid.clone();
+                    let pid_rm = p.id.clone();
+                    let title = s
+                        .h
+                        .sessions
+                        .iter()
+                        .find(|sess| sess.id == *sid)
+                        .map(|sess| {
+                            if sess.title.is_empty() {
+                                sid.clone()
+                            } else {
+                                sess.title.clone()
+                            }
+                        })
+                        .unwrap_or_else(|| sid.clone());
+                    convs = convs.child(
+                        row()
+                            .w_full()
+                            .items_center()
+                            .gap(6.0)
+                            .child(
+                                Button::new(title)
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(move |s: &mut State| {
+                                        s.h.select(Some(sid_open.clone()));
+                                        s.page = Page::Chat;
+                                    })
+                                    .build(k),
+                            )
+                            .child(
+                                Button::new("Remove")
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(move |s: &mut State| {
+                                        s.h.project_remove_session(&pid_rm, &sid_rm);
+                                    })
+                                    .build(k),
+                            ),
+                    );
+                }
+                card = card.child(convs);
+            }
+
+            body = body.child(card.key(format!("project-{}", p.id)));
+        }
+    }
+
+    body.w_full().h_full().px(20.0).py(18.0)
+}
+
 // ------------------------------------------------------------------------------------ skills
 
 /// How the Skills page groups its cards.
@@ -5940,6 +6154,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         Page::Settings => settings_page(s, &k),
         Page::Cron => cron_page(s, &k),
         Page::Skills => skills_page(s, &k),
+        Page::Projects => projects_page(s, &k),
         Page::Market => market_page(s, &k),
         Page::Chat => chat_pane(s, &k, dark, cx.hover_none(), &mut layer),
     };
@@ -5947,6 +6162,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         _ if s.page == Page::Settings => "Settings".to_owned(),
         _ if s.page == Page::Cron => "Automations".to_owned(),
         _ if s.page == Page::Skills => "Skills".to_owned(),
+        _ if s.page == Page::Projects => "Projects".to_owned(),
         _ if s.page == Page::Market => "Skill Repo".to_owned(),
         None => "New chat".to_owned(),
         Some(id) => s.h.row(id).map(|r| r.display_title().to_owned()).unwrap_or_else(|| "Chat".into()),

@@ -8,12 +8,14 @@ export interface GyrConfig {
   port: number;
   dataDir: string;
   workspaceDir: string;
+  projectsDir: string;
   uploadsDir: string;
   skillsDir: string;
   skillsRepo: string;
   soulPath: string;
   dbPath: string;
   memoryDbPath: string;
+  projectsDbPath: string;
   auth: {
     token?: string;
     user?: string;
@@ -109,10 +111,11 @@ export function loadConfig(overrides?: Partial<{ dataDir: string; port: number; 
   }
 
   const workspaceDir = expandHome(overrides?.workspaceDir ?? process.env.GYR_WORKSPACE_DIR ?? join(dataDir, "workspace"));
+  const projectsDir = expandHome(process.env.GYR_PROJECTS_DIR ?? join(workspaceDir, "projects"));
   const uploadsDir = join(dataDir, "uploads");
   const skillsDir = join(dataDir, "skills");
 
-  for (const dir of [dataDir, workspaceDir, uploadsDir, skillsDir]) {
+  for (const dir of [dataDir, workspaceDir, projectsDir, uploadsDir, skillsDir]) {
     mkdirSync(dir, { recursive: true });
   }
 
@@ -136,12 +139,14 @@ export function loadConfig(overrides?: Partial<{ dataDir: string; port: number; 
     port: overrides?.port ?? (Number(process.env.GYR_PORT) || 9130),
     dataDir,
     workspaceDir,
+    projectsDir,
     uploadsDir,
     skillsDir,
     skillsRepo: (process.env.GYR_SKILLS_REPO ?? "fpanizza1/gyr-skills").trim(),
     soulPath: join(dataDir, "SOUL.md"),
     dbPath: join(dataDir, "gyr.sqlite"),
     memoryDbPath: join(dataDir, "memory.sqlite"),
+    projectsDbPath: join(dataDir, "projects.sqlite"),
     auth: {
       token: process.env.GYR_KEY?.trim() || process.env.GYR_AUTH_TOKEN?.trim() || undefined,
       user: process.env.GYR_AUTH_USER?.trim() || undefined,

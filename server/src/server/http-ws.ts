@@ -7,7 +7,7 @@ import type { ModelRef } from "@earendil-works/pi-durable";
 import { WebSocket, WebSocketServer } from "ws";
 import { MAX_UPLOAD_BYTES, type GyrRuntime } from "../harness/runtime.js";
 import type { UpdateCronJobPatch } from "../scheduler/cron.js";
-import type { ServerEvent, TriggerType } from "../types.js";
+import type { ProjectStatus, ServerEvent, TriggerType } from "../types.js";
 import { applyServerUpdate, checkServerUpdate } from "../update.js";
 
 const SERVER_VERSION = "0.0.3";
@@ -738,6 +738,87 @@ export class GyrServer {
       }
       case "memory.consolidate":
         return await rt.consolidateMemories();
+
+      case "project.list": {
+        const includeArchived = Boolean(params.include_archived);
+        return { projects: rt.projects.list({ includeArchived }) };
+      }
+      case "project.get": {
+        const projectId = requireString(params.project_id, "project_id");
+        const project = rt.projects.get(projectId);
+        if (!project) throw new RpcError(-32004, `Project not found: ${projectId}`);
+        return { project };
+      }
+      case "project.create": {
+        const sessionId = asOptionalString(params.session_id);
+        let name = asOptionalString(params.name);
+        let description = typeof params.description === "string" ? params.description.trim() : "";
+        if (sessionId && (!name || !description)) {
+          try {
+            const detail = await rt.getSession(sessionId);
+            const title = detail.session.title;
+            if (!name) name = title || "Untitled project";
+            if (!description) {
+              const snippet = detail.items
+                .filter((i) => i.kind === "user" || i.kind === "assistant")
+                .slice(0, 4)
+                .map((i) => (i.text ?? "").trim())
+                .filter(Boolean)
+                .join(" ")
+                .slice(0, 180);
+              description = snippet || title || "";
+            }
+          } catch {
+            // session not found or empty; keep provided/default values
+          }
+        }
+        const status = asOptionalString(params.status) as ProjectStatus | undefined;
+        const project = rt.projects.create({
+          name: name ?? "Untitled project",
+          description,
+          status,
+          sessionId,
+        });
+        return { project };
+      }
+      case "project.update": {
+        const projectId = requireString(params.project_id, "project_id");
+        const project = rt.projects.update(projectId, {
+          name: asOptionalString(params.name),
+          description: typeof params.description === "string" ? params.description : undefined,
+          status: asOptionalString(params.status) as ProjectStatus | undefined,
+          archived: typeof params.archived === "boolean" ? params.archived : undefined,
+        });
+        if (!project) throw new RpcError(-32004, `Project not found: ${projectId}`);
+        return { project };
+      }
+      case "project.delete": {
+        const projectId = requireString(params.project_id, "project_id");
+        return { ok: rt.projects.delete(projectId) };
+      }
+      case "project.session.add": {
+        const projectId = requireString(params.project_id, "project_id");
+        const sessionId = requireString(params.session_id, "session_id");
+        const project = rt.projects.addSession(projectId, sessionId);
+        if (!project) throw new RpcError(-32004, `Project not found: ${projectId}`);
+        return { project };
+      }
+      case "project.session.remove": {
+        const projectId = requireString(params.project_id, "project_id");
+        const sessionId = requireString(params.session_id, "session_id");
+        const project = rt.projects.removeSession(projectId, sessionId);
+        if (!project) throw new RpcError(-32004, `Project not found: ${projectId}`);
+        return { project };
+      }
+      case "project.session.create": {
+        const projectId = requireString(params.project_id, "project_id");
+        const existing = rt.projects.get(projectId);
+        if (!existing) throw new RpcError(-32004, `Project not found: ${projectId}`);
+        const title = asOptionalString(params.title) ?? `${existing.name} chat`;
+        const session = await rt.createSession({ title });
+        const project = rt.projects.addSession(projectId, session.id) ?? existing;
+        return { session, project };
+      }
 
       default:
         throw new RpcError(-32601, `Method not found: ${method}`);

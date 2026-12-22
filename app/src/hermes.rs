@@ -612,6 +612,12 @@ enum Pending {
     CronAdd,
     CronRun(String),
     SkillList,
+    ProjectList,
+    ProjectCreate,
+    ProjectUpdate,
+    ProjectDelete,
+    ProjectSessionCreate,
+    ProjectSessionChange,
     SkillToggle { name: String },
     SkillCatalog,
     SkillSearch(String),
@@ -707,6 +713,31 @@ pub struct Skills {
     pub busy: Vec<String>,
 }
 
+/// A project tracked by the Gyr backend (`project.list`).
+#[derive(Clone)]
+pub struct Project {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub status: String,
+    pub folder: String,
+    pub archived: bool,
+    pub session_ids: Vec<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Default)]
+pub struct Projects {
+    pub list: Vec<Project>,
+    pub loaded: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub show_archived: bool,
+    pub busy: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct HubSkill {
     pub name: String,
@@ -789,6 +820,7 @@ pub struct Hermes {
     search_want: String,
     pub cron: Cron,
     pub skills: Skills,
+    pub projects: Projects,
     pub market: Market,
     pub models: Models,
     pub draft_model: Option<(String, String)>,
@@ -924,6 +956,7 @@ impl Hermes {
             search_want: String::new(),
             cron: Cron::default(),
             skills: Skills::default(),
+            projects: Projects::default(),
             market: Market::default(),
             models: Models::default(),
             draft_model: None,
@@ -1856,6 +1889,108 @@ impl Hermes {
         self.call("skill.list", json!({}), Pending::SkillList);
     }
 
+    pub fn projects_refresh(&mut self) {
+        if self.conn != Conn::Connected || self.projects.loading {
+            return;
+        }
+        self.projects.loading = true;
+        self.call(
+            "project.list",
+            json!({"include_archived": self.projects.show_archived}),
+            Pending::ProjectList,
+        );
+    }
+
+    pub fn project_create(&mut self, name: &str, description: &str, session_id: Option<&str>) {
+        if self.conn != Conn::Connected {
+            return;
+        }
+        let mut params = json!({});
+        if !name.trim().is_empty() {
+            params["name"] = json!(name.trim());
+        }
+        if !description.trim().is_empty() {
+            params["description"] = json!(description.trim());
+        }
+        if let Some(sid) = session_id {
+            params["session_id"] = json!(sid);
+        }
+        self.call("project.create", params, Pending::ProjectCreate);
+    }
+
+    pub fn project_update(
+        &mut self,
+        project_id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+        status: Option<&str>,
+        archived: Option<bool>,
+    ) {
+        if self.conn != Conn::Connected {
+            return;
+        }
+        let mut params = json!({"project_id": project_id});
+        if let Some(v) = name {
+            params["name"] = json!(v);
+        }
+        if let Some(v) = description {
+            params["description"] = json!(v);
+        }
+        if let Some(v) = status {
+            params["status"] = json!(v);
+        }
+        if let Some(v) = archived {
+            params["archived"] = json!(v);
+        }
+        self.call("project.update", params, Pending::ProjectUpdate);
+    }
+
+    pub fn project_delete(&mut self, project_id: &str) {
+        if self.conn != Conn::Connected {
+            return;
+        }
+        self.call(
+            "project.delete",
+            json!({"project_id": project_id}),
+            Pending::ProjectDelete,
+        );
+    }
+
+    pub fn project_create_session(&mut self, project_id: &str, title: Option<&str>) {
+        if self.conn != Conn::Connected {
+            return;
+        }
+        let mut params = json!({"project_id": project_id});
+        if let Some(t) = title {
+            if !t.trim().is_empty() {
+                params["title"] = json!(t.trim());
+            }
+        }
+        self.call("project.session.create", params, Pending::ProjectSessionCreate);
+    }
+
+    pub fn project_add_session(&mut self, project_id: &str, session_id: &str) {
+        if self.conn != Conn::Connected {
+            return;
+        }
+        self.call(
+            "project.session.add",
+            json!({"project_id": project_id, "session_id": session_id}),
+            Pending::ProjectSessionChange,
+        );
+    }
+
+    pub fn project_remove_session(&mut self, project_id: &str, session_id: &str) {
+        if self.conn != Conn::Connected {
+            return;
+        }
+        self.call(
+            "project.session.remove",
+            json!({"project_id": project_id, "session_id": session_id}),
+            Pending::ProjectSessionChange,
+        );
+    }
+
     pub fn skill_toggle(&mut self, name: &str, enabled: bool) {
         if self.conn != Conn::Connected {
             return;
@@ -2568,6 +2703,38 @@ impl Hermes {
                 list.sort_by(|a, b| (a.category.is_empty(), &a.category, &a.name).cmp(&(b.category.is_empty(), &b.category, &b.name)));
                 self.skills.list = list;
             }
+            Pending::ProjectList => {
+                self.projects.loading = false;
+                self.projects.loaded = true;
+                self.projects.error = None;
+                let list: Vec<Project> = r
+                    .get("projects")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(project_from_gyr).collect())
+                    .unwrap_or_default();
+                self.projects.list = list;
+            }
+            Pending::ProjectCreate => {
+                if let Some(p) = r.get("project").and_then(project_from_gyr) {
+                    self.toast(format!("Project created: {}", p.name), false);
+                }
+                self.projects_refresh();
+            }
+            Pending::ProjectUpdate | Pending::ProjectSessionChange => {
+                self.projects_refresh();
+            }
+            Pending::ProjectDelete => {
+                self.toast("Project deleted", false);
+                self.projects_refresh();
+            }
+            Pending::ProjectSessionCreate => {
+                if let Some(sid) = r.get("session").and_then(|s| s.get("id")).and_then(Value::as_str) {
+                    let sid = sid.to_owned();
+                    self.select(Some(sid));
+                }
+                self.sort_sessions();
+                self.projects_refresh();
+            }
             Pending::SkillToggle { .. } => {
                 if let Some(a) = r.get("skills").and_then(Value::as_array) {
                     let mut list: Vec<Skill> = a.iter().filter_map(skill_from_gyr).collect();
@@ -2838,6 +3005,18 @@ impl Hermes {
                 self.skills.loading = false;
                 self.skills.loaded = true;
                 self.skills.error = Some(msg);
+            }
+            Pending::ProjectList => {
+                self.projects.loading = false;
+                self.projects.loaded = true;
+                self.projects.error = Some(msg);
+            }
+            Pending::ProjectCreate
+            | Pending::ProjectUpdate
+            | Pending::ProjectDelete
+            | Pending::ProjectSessionCreate
+            | Pending::ProjectSessionChange => {
+                self.toast(format!("Project error: {msg}"), true);
             }
             Pending::SkillToggle { name } => {
                 self.toast(format!("Couldn't toggle {name}: {msg}"), true);
@@ -3504,6 +3683,27 @@ fn skill_from_gyr(j: &Value) -> Option<Skill> {
         enabled: j.get("enabled").and_then(Value::as_bool).unwrap_or(true),
         provenance: "gyr".into(),
         usage: 0,
+    })
+}
+
+fn project_from_gyr(j: &Value) -> Option<Project> {
+    let id = j.get("id")?.as_str()?.to_owned();
+    let session_ids = j
+        .get("session_ids")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    Some(Project {
+        id,
+        slug: str_of(j, "slug"),
+        name: str_of(j, "name"),
+        description: str_of(j, "description"),
+        status: non_empty(str_of(j, "status")).unwrap_or_else(|| "active".into()),
+        folder: str_of(j, "folder"),
+        archived: j.get("archived").and_then(Value::as_bool).unwrap_or(false),
+        session_ids,
+        created_at: j.get("created_at").and_then(Value::as_i64).unwrap_or(0),
+        updated_at: j.get("updated_at").and_then(Value::as_i64).unwrap_or(0),
     })
 }
 
