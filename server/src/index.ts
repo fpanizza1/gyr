@@ -1,4 +1,6 @@
 import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
 import { loadConfig } from "./config.js";
 import { GyrRuntime } from "./harness/runtime.js";
 import { GyrServer } from "./server/http-ws.js";
@@ -39,6 +41,28 @@ async function main(): Promise<void> {
     );
   }
   console.log(`[gyr] rtk: ${detectRtk()}`);
+
+  const restartMarker = join(config.dataDir, "restart-notify.json");
+  let startupTitle = "Gyr started";
+  let startupBody = "Gyr server is online.";
+  if (existsSync(restartMarker)) {
+    startupTitle = "Gyr updated";
+    startupBody = "Gyr server restarted and is online.";
+    try {
+      const parsed = JSON.parse(readFileSync(restartMarker, "utf8")) as { message?: string };
+      if (parsed.message) startupBody = parsed.message;
+    } catch {
+      // keep default body
+    }
+    try {
+      unlinkSync(restartMarker);
+    } catch {
+      // ignore
+    }
+  }
+  void runtime.push
+    .pushAll({ kind: "message", title: startupTitle, body: startupBody })
+    .catch((err) => console.error("[gyr] startup push failed:", err));
 
   let shuttingDown = false;
   const shutdown = async (signal: string) => {

@@ -55,8 +55,11 @@ if [ "$src_changed" -eq 1 ]; then
 fi
 
 if command -v systemctl >/dev/null 2>&1 && systemctl --user list-unit-files gyr.service >/dev/null 2>&1; then
+  mkdir -p "$HOME/.gyr"
+  short_sha="$(git rev-parse --short HEAD)"
+  printf '{"message":"Gyr server updated to %s and restarted."}\n' "$short_sha" > "$HOME/.gyr/restart-notify.json"
   systemctl --user restart gyr.service
-  echo "==> Updated server and restarted gyr.service ($(git rev-parse --short HEAD))"
+  echo "==> Updated server and restarted gyr.service ($short_sha)"
 else
   echo "==> Updated server ($(git rev-parse --short HEAD)); no gyr.service found to restart"
 fi
