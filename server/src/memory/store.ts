@@ -339,12 +339,12 @@ export class MemoryStore {
    * only high-importance `identity`, `preference`, and `mistake` memories, deterministic order
    * so prefix caching stays intact across turns.
    */
-  renderCoreContext(maxChars = 1600): string {
+  renderCoreContext(maxChars = 2400): string {
     const rows = this.#db
       .prepare(
         `SELECT * FROM memories
          WHERE archived = 0 AND category IN ('identity', 'preference', 'routine', 'mistake') AND importance >= 0.7
-         ORDER BY category ASC, id ASC
+         ORDER BY importance DESC, updated_at DESC, id DESC
          LIMIT 25`,
       )
       .all() as Array<Record<string, unknown>>;
