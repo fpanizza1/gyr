@@ -3706,16 +3706,8 @@ fn cron_card(s: &State, job: &hermes::CronJob, runs: &[&hermes::SessionRow], k: 
     }
     if job.enabled && !job.next_run.is_empty() {
         when.push(format!("next {}", short_time(&job.next_run)));
-    }
-    if !job.last_run.is_empty() {
+    } else if !job.last_run.is_empty() {
         when.push(format!("last {}", short_time(&job.last_run)));
-    }
-    if job.cooldown_seconds > 0 {
-        when.push(format!("cooldown {}s", job.cooldown_seconds));
-    }
-    if !job.deliver.is_empty() {
-        let to: Vec<&str> = job.deliver.split(',').map(|d| if d.trim().eq_ignore_ascii_case(hermes::DELIVER_HERE) { "Gyr" } else { d.trim() }).collect();
-        when.push(format!("to {}", to.join(", ")));
     }
     if !when.is_empty() {
         card = card.child(text(when.join("  ·  ")).font(k.ty.small).color(c.text_muted).wrap());
@@ -5846,14 +5838,14 @@ fn appearance_section(s: &State, k: &Kit) -> El {
     section
 }
 
-/// Push notifications on the connected Gyr server (built in natively, no plugin needed).
+/// Push notifications on the connected Gyr server.
 fn notifications_section(s: &State, k: &Kit) -> El {
     let c = &k.c;
     let (status, color) = match &s.h.push_state {
-        hermes::PushState::On => ("On: Gyr notifies this phone when a reply finishes, it needs you, or an automation runs.".to_owned(), c.text_muted),
+        hermes::PushState::On => ("On".to_owned(), c.text_muted),
         hermes::PushState::Unknown => ("Checking…".to_owned(), c.text_faint),
-        hermes::PushState::NoPlugin => ("Push notifications are built into Gyr natively — no plugin installation needed. Try checking again once connected.".to_owned(), c.text_muted),
-        hermes::PushState::Failed(e) => (format!("Couldn't turn them on: {e}"), c.danger.fg),
+        hermes::PushState::NoPlugin => ("Not connected".to_owned(), c.text_muted),
+        hermes::PushState::Failed(e) => (format!("Error: {e}"), c.danger.fg),
     };
     let mut buttons = row().gap(8.0).pt(4.0);
     if s.h.push_state != hermes::PushState::On {
