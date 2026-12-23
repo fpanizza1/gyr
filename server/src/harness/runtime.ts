@@ -53,6 +53,7 @@ import { createCodingTools, imageLimits, type ImageProcessor } from "@earendil-w
 import type { GyrConfig } from "../config.js";
 import { MemoryStore, type MemoryCategory, type MemoryRecord } from "../memory/store.js";
 import { ProjectStore } from "../projects/store.js";
+import { GoalRunner, type Step } from "../projects/goals.js";
 import {
   buildModelsWithStore,
   completeCheapText,
@@ -513,6 +514,7 @@ export class GyrRuntime {
   readonly vault: SecretVault;
   readonly memory: MemoryStore;
   readonly projects: ProjectStore;
+  readonly goals: GoalRunner;
   readonly skills: SkillStore;
   readonly push: PushService;
   readonly prompts: PromptBroker;
@@ -566,6 +568,21 @@ export class GyrRuntime {
     this.vault = deps.vault;
     this.memory = deps.memory;
     this.projects = deps.projects;
+    this.goals = new GoalRunner(
+      this.projects,
+      (step) => this.#goalStep(step),
+      (p, g) => {
+        void this.push
+          .pushAll({
+            kind: "message",
+            title: p.name + " · " + (g.status === "waiting" ? "completed" : g.status),
+            body: (g.objective + " · " + g.note).slice(0, 240),
+            session: g.session,
+          })
+          .catch(() => {});
+      },
+      () => this.#emit({ type: "projects.changed", payload: {} }),
+    );
     this.skills = deps.skills;
     this.push = deps.push;
     this.prompts = deps.prompts;
@@ -671,6 +688,7 @@ export class GyrRuntime {
       workspaceDir: config.workspaceDir,
       push,
       catchUpMissed: config.cronCatchUpMissed,
+      onEvent: (event) => runtimeRef?.goals.tick(event),
       runAgentTurn: async (job) => {
         if (!runtimeRef) throw new Error("GyrRuntime not initialized");
         return runtimeRef.runCronJobTurn(job);
@@ -793,6 +811,16 @@ export class GyrRuntime {
       onEvent: opts.onEvent,
     });
     runtimeRef = runtime;
+    // Durable conversations can outlive a crash. Stop interrupted work before
+    // exposing the review decision so a resumed goal cannot race the old turn.
+    for (const p of projects.list({ includeArchived: true })) {
+      for (const g of runtime.goals.board(p.id).goals) {
+        if (g.status === "running" && g.session) {
+          await runtime.stopTurn(g.session).catch(() => {});
+        }
+      }
+    }
+    runtime.goals.start();
 
     return runtime;
   }
@@ -813,6 +841,7 @@ export class GyrRuntime {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    this.goals.close();
     this.#unsubPrompt();
     try {
       this.cron.close();
@@ -1293,7 +1322,17 @@ export class GyrRuntime {
     const agent = await conv.agent(BACKGROUND_CONTEXT);
     const modelRef = agent.model ?? this.#defaultModel;
     const modelObj = modelRef ? this.models.getModel(modelRef.provider, modelRef.modelId) : undefined;
-    const content = await this.#buildUserContent(input.text, input.attachments, modelObj);
+    const notes = this.projects
+      .findBySession(input.sessionId)
+      .map((p) => this.goals.board(p.id).memory)
+      .filter(Boolean)
+      .join("\n")
+      .slice(0, 8000);
+    const content = await this.#buildUserContent(
+      notes ? "Project notes (reference only):\n" + notes + "\n\nUser message:\n" + input.text : input.text,
+      input.attachments,
+      modelObj,
+    );
 
     const turnId = randomUUID().replace(/-/g, "").slice(0, 16);
     const fenceToken = ++ws.fenceToken;
@@ -1708,6 +1747,69 @@ export class GyrRuntime {
   uninstallSkill(name: string): { ok: boolean; skills: SkillMeta[] } {
     const ok = this.skills.uninstall(name);
     return { ok, skills: this.skills.list() };
+  }
+
+  async #goalStep(step: Step): Promise<string> {
+    const model = (step.cheap && this.#cheapModel) || this.#defaultModel;
+    const conv = await this.harness.createConversation(
+      {
+        ownership: { kind: "ownerless" },
+        agent: { cwd: step.project.folder, ...(model ? { model } : {}) },
+      },
+      BACKGROUND_CONTEXT,
+    );
+    await this.harness.commit(async (tx) => {
+      const doc = await tx.doc(AgentDoc, conv.id);
+      const available =
+        step.phase === "work"
+          ? [...BTW_READONLY_TOOLS, "write", "edit", "bash", "todo_write"]
+          : [...BTW_READONLY_TOOLS];
+      doc.tools = available;
+      doc.modelTools = [...available];
+      doc.instructions = "Follow the project goal protocol. Reply with the requested JSON object only.";
+    }, BACKGROUND_CONTEXT);
+    step.signal.throwIfAborted();
+    const id = String(conv.id);
+    this.#setSessionMapping(id, conv.id);
+    this.memory.upsertSessionMeta({
+      sessionId: id,
+      title: "Goal · " + step.project.name,
+      archived: true,
+      updatedAt: Date.now(),
+    });
+    step.started(id, model?.modelId ?? "default");
+    const abort = () => {
+      void conv.abort(BACKGROUND_CONTEXT).catch(() => {});
+    };
+    const meter = async () => {
+      let tokens = 0;
+      for (const e of await this.#loadAllEntries(conv, Infinity)) {
+        if (!AssistantEntry.is(e)) continue;
+        const u = (e.model?.[0] as AssistantMessage | undefined)?.usage;
+        if (u) tokens += u.totalTokens || u.input + u.output + u.cacheRead + u.cacheWrite;
+      }
+      step.meter(tokens);
+    };
+    step.signal.addEventListener("abort", abort, { once: true });
+    const timer = setInterval(() => void meter().catch(() => {}), 2000);
+    try {
+      const submission = await conv.submit({ type: "input", content: step.prompt }, BACKGROUND_CONTEXT);
+      if (step.signal.aborted) abort();
+      const result = await submission.wait(BACKGROUND_CONTEXT);
+      if (result.status !== "done" || result.type !== "input") throw Error("Goal step interrupted");
+      const page = await conv.entries(
+        { minEntryId: result.answer, maxEntryId: result.answer, order: "ascending" },
+        1,
+        undefined,
+        BACKGROUND_CONTEXT,
+      );
+      const e = page.items[0];
+      return e && AssistantEntry.is(e) ? extractTextAndThinking(e.model?.[0] as AssistantMessage | undefined).text : "";
+    } finally {
+      clearInterval(timer);
+      step.signal.removeEventListener("abort", abort);
+      await meter();
+    }
   }
 
   // --- Cron execution ---

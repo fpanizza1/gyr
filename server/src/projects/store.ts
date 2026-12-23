@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { Board } from "./goals.js";
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -79,6 +80,11 @@ export class ProjectStore {
         archived INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS goal_boards (
+        project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        data TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS project_sessions (
@@ -249,6 +255,15 @@ export class ProjectStore {
       .run(projectId, sessionId);
     this.#db.prepare("UPDATE projects SET updated_at = ? WHERE id = ?").run(Date.now(), projectId);
     return this.get(projectId);
+  }
+
+  readBoard(id:string):Board|undefined {
+    const row=this.#db.prepare("SELECT data FROM goal_boards WHERE project_id=?").get(id);
+    return row ? JSON.parse(String(row.data)) : undefined;
+  }
+
+  writeBoard(id:string,b:Board) {
+    this.#db.prepare("INSERT OR REPLACE INTO goal_boards VALUES (?,?)").run(id,JSON.stringify(b));
   }
 
   close(): void {

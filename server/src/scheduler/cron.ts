@@ -60,6 +60,7 @@ export interface CronSchedulerDeps {
   push: PushService;
   runAgentTurn: (job: CronJob) => Promise<{ sessionId: string; reply: string }>;
   catchUpMissed?: boolean;
+  onEvent?: (event: AutomationEventName) => void;
   onChanged?: (jobId?: string) => void;
 }
 
@@ -517,6 +518,7 @@ export class CronScheduler {
 
   /** Emit an internal Gyr lifecycle event to matching `event` automations. */
   emitEvent(eventName: AutomationEventName, detail?: Record<string, unknown>): void {
+    this.#deps.onEvent?.(eventName);
     const sourceJobId = typeof detail?.job_id === "string" ? detail.job_id : undefined;
     const sourceEvent = typeof detail?.source_event === "string" ? detail.source_event : undefined;
 

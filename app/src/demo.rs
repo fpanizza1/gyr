@@ -2239,6 +2239,26 @@ mod tests {
     }
 
     #[test]
+    fn goals_open_on_phone_and_desktop() {
+        fn scene(s: &mut State) {
+            projects(s);
+            s.h.projects.list[0].board = json!({"daily":500000,"used":3200,"parallel":1,"goals":[
+                {"id":"test","status":"blocked","objective":"Check backups","budget":150000,"note":"Which drive?"}
+            ]});
+        }
+        for mut rt in [phone_on(scene), desktop(scene)] {
+            let review = at(&rt, "review-inbox-test");
+            tap(&mut rt, review);
+            assert!(rt.presented("goal-answer").is_some());
+            let close = at(&rt, "review-inbox-test");
+            tap(&mut rt, close);
+            let new = at(&rt, "goals-new-home");
+            tap(&mut rt, new);
+            assert!(rt.presented("goal-objective").is_some());
+        }
+    }
+
+    #[test]
     fn project_management_expands_in_place_and_chat_opens_in_the_same_pane() {
         let mut rt = desktop(projects);
         let manage = at(&rt, "manage-project/home");

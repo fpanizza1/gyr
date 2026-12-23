@@ -15,6 +15,20 @@ Fast, lightweight, crash-durable personal AI agent built on **Pi Durable** (`@ea
 - `app/` — Native GPU desktop & Android client built on Rune, speaking Gyr's clean v1 JSON-RPC WebSocket + HTTP protocol (`app.gyr`, installs cleanly alongside Talaria with its own `%APPDATA%\gyr` / `~/.config/gyr` settings)
 - `docs/protocol.md` — Clean v1 WebSocket + HTTP protocol shared between `server/` and `app/`
 
+## Project goals
+
+Update the server and client together. In **Projects**, choose **+ Goal** on an existing project. Enter an objective, optionally define success criteria and prerequisites, and choose how often Gyr should ask before continuing.
+
+- **Manual** waits for Resume before each step.
+- **Assisted** plans immediately and sends each subsequent step to **Needs attention** for approval.
+- **Autonomous** continues until verification succeeds or a limit, interruption or decision stops it.
+
+Planning and verification use read-only tools. Work steps can write files and run shell commands under the existing trust controls. Goal instructions specify the project directory, which is shared by parallel goals. It is not a filesystem sandbox. Use **Memory & limits** to edit shared notes, set the UTC daily token budget and allow up to four independent goals at once. Linked chats also receive the notes.
+
+Each step starts a new archived session with a compact checkpoint. Review the last session from the goal card. The default limits are 150,000 reported tokens across a goal's lifetime and 500,000 per project per UTC day. Usage includes cache reads and writes. In-flight requests can overshoot these limits. After 20 steps, three repeated results, a ten-minute step timeout or an interrupted restart, review the goal before resuming. Paused, waiting and blocked goals make no model requests.
+
+For recurring work, enter a five-field cron expression such as `0 9 * * 1` for Mondays at 09:00 server time. Event goals can listen for `job.succeeded`, `job.failed`, `session.completed` or `server.started`. Events are server-wide and only wake waiting goals. Triggers during a run do not queue duplicate runs. A prerequisite unlocks dependent goals after its first verified run. Suggested follow-ups require explicit approval.
+
 ## Quick Start
 
 ### 1. Server

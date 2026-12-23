@@ -8,6 +8,7 @@ mod cache;
 mod config;
 mod demo;
 mod files;
+mod goals;
 pub mod hermes;
 mod mascot;
 pub mod net;
@@ -77,6 +78,7 @@ pub(crate) struct State {
     archive_open: bool,
     collapsed_projects: HashSet<String>,
     managing_project: Option<String>,
+    goal_form: goals::Form,
     /// How many runs each scheduled task's card lists.
     runs_shown: HashMap<String, usize>,
     cron_history_job: Option<String>,
@@ -4161,6 +4163,7 @@ fn projects_page(s: &State, k: &Kit) -> El {
                 .build(k),
         );
     body = body.child(head.key("projects-head"));
+    if let Some(inbox) = goals::inbox(s,k) { body = body.child(inbox.key("goal-inbox")); }
 
     if let Some(ref e) = pr.error {
         body = body.child(text(e.clone()).font(k.ty.small).color(c.danger.fg).wrap().selectable(true).key("projects-error"));
@@ -4227,6 +4230,9 @@ fn projects_page(s: &State, k: &Kit) -> El {
             }
             if managing && !p.folder.is_empty() {
                 card = card.child(text(p.folder.clone()).font(k.ty.small).color(c.text_faint).wrap().selectable(true));
+            }
+            if p.board.is_object() {
+                card = card.child(goals::panel(s,k,p));
             }
             let mut convs = col().w_full().gap(2.0).pt(4.0);
             convs = convs.child(row().w_full().center_y()
@@ -6362,6 +6368,7 @@ fn new_state(net: Net, cfg: Config) -> State {
         archive_open: false,
         collapsed_projects: HashSet::new(),
         managing_project: None,
+        goal_form: goals::Form::default(),
         runs_shown: HashMap::new(),
         cron_history_job: None,
         cron_history_date: CronHistoryDate::All,

@@ -723,6 +723,7 @@ pub struct Skills {
 /// A project tracked by the Gyr backend (`project.list`).
 #[derive(Clone)]
 pub struct Project {
+    pub board: Value,
     pub id: String,
     pub slug: String,
     pub name: String,
@@ -737,6 +738,7 @@ pub struct Project {
 
 #[derive(Default)]
 pub struct Projects {
+    refresh_pending: bool,
     pub list: Vec<Project>,
     pub loaded: bool,
     pub loading: bool,
@@ -1848,8 +1850,16 @@ impl Hermes {
         self.call("skill.list", json!({}), Pending::SkillList);
     }
 
+    pub fn goal_command(&mut self, params: Value) {
+        self.call("goal.command", params, Pending::ProjectUpdate);
+    }
+
     pub fn projects_refresh(&mut self) {
-        if self.conn != Conn::Connected || self.projects.loading {
+        if self.projects.loading {
+            self.projects.refresh_pending = true;
+            return;
+        }
+        if self.conn != Conn::Connected {
             return;
         }
         self.projects.loading = true;
@@ -2670,6 +2680,9 @@ impl Hermes {
                     .map(|a| a.iter().filter_map(project_from_gyr).collect())
                     .unwrap_or_default();
                 self.projects.list = list;
+                if std::mem::take(&mut self.projects.refresh_pending) {
+                    self.projects_refresh();
+                }
             }
             Pending::ProjectCreate => {
                 if let Some(p) = r.get("project").and_then(project_from_gyr) {
@@ -3031,6 +3044,7 @@ impl Hermes {
                 self.refresh_archived();
                 return;
             }
+            "projects.changed" => self.projects_refresh(),
             "cron.changed" => {
                 if self.cron.loaded {
                     self.cron_refresh();
@@ -3563,6 +3577,7 @@ fn project_from_gyr(j: &Value) -> Option<Project> {
         .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
         .unwrap_or_default();
     Some(Project {
+        board: j["board"].clone(),
         id,
         slug: str_of(j, "slug"),
         name: str_of(j, "name"),

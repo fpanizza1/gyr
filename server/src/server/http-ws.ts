@@ -771,15 +771,18 @@ export class GyrServer {
       case "memory.consolidate":
         return await rt.consolidateMemories();
 
+      case "goal.command":
+        return { board: rt.goals.command(requireString(params.project_id, "project_id"), params) };
       case "project.list": {
         const includeArchived = Boolean(params.include_archived);
-        return { projects: rt.projects.list({ includeArchived }) };
+        const projects = rt.projects.list({ includeArchived }).map((p) => ({ ...p, board: rt.goals.board(p.id) }));
+        return { projects };
       }
       case "project.get": {
         const projectId = requireString(params.project_id, "project_id");
         const project = rt.projects.get(projectId);
         if (!project) throw new RpcError(-32004, `Project not found: ${projectId}`);
-        return { project };
+        return { project: { ...project, board: rt.goals.board(projectId) } };
       }
       case "project.create": {
         const sessionId = asOptionalString(params.session_id);
@@ -822,10 +825,12 @@ export class GyrServer {
           archived: typeof params.archived === "boolean" ? params.archived : undefined,
         });
         if (!project) throw new RpcError(-32004, `Project not found: ${projectId}`);
+        rt.goals.tick();
         return { project };
       }
       case "project.delete": {
         const projectId = requireString(params.project_id, "project_id");
+        rt.goals.stopProject(projectId);
         return { ok: rt.projects.delete(projectId) };
       }
       case "project.session.add": {
