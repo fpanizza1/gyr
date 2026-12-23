@@ -2465,7 +2465,7 @@ fn is_blank_tool(item: &Item) -> bool {
 }
 
 /// A run of one or more tool calls rendered as a friendly summary word with an inline chevron;
-/// clicking the word smoothly expands the technical details card with the Sitting girl perched on top.
+/// clicking the word smoothly expands the technical details card with the perched Gyrfalcon on top.
 fn tool_group(s: &State, key: &str, chat: &Chat, start: usize, end: usize, k: &Kit, dark: bool, touch: bool) -> El {
     let c = &k.c;
     let id = format!("{key}/{start}");
@@ -2490,7 +2490,7 @@ fn tool_group(s: &State, key: &str, chat: &Chat, start: usize, end: usize, k: &K
             .child(disclosure_label(id.clone(), friendly, true, true, k))
     } else {
         let mark = if running {
-            mascot::sprite(pose, dark, 40.0)
+            mascot::sprite(pose, dark, &s.cfg.accent, 40.0)
         } else {
             row().gap(2.0).center_y().children([6.0, 14.0, 10.0, 5.0].into_iter().map(|h| {
                 el().size(2.5, h).radius(1.25).fill(c.icon_accent)
@@ -2513,7 +2513,7 @@ fn tool_group(s: &State, key: &str, chat: &Chat, start: usize, end: usize, k: &K
         group = group
             .child(details_card(&id, list, k))
             .child(
-                mascot::sprite(mascot::Pose::Sitting, dark, 48.0)
+                mascot::sprite(mascot::Pose::Sitting, dark, &s.cfg.accent, 48.0)
                     .key(format!("{id}/sitter"))
                     .pin(Some(4.0), Some(0.0), None, None)
                     .paint_order(1)
@@ -2529,9 +2529,9 @@ fn tool_group(s: &State, key: &str, chat: &Chat, start: usize, end: usize, k: &K
     group
 }
 
-/// The active turn indicator: full-body animated pixel girl paired with a friendly status word.
+/// The active turn indicator: animated Gyrfalcon mascot paired with a friendly status word.
 /// When technical details exist, the status word itself carries a rotating arrow and smoothly
-/// reveals the technical details card with the girl perched on top of it.
+/// reveals the technical details card with the falcon perched on top of it.
 fn activity_row(
     s: &State,
     key: &str,
@@ -2589,7 +2589,7 @@ fn activity_row(
     }
 
     // Single persistent mascot sprite: transitions smoothly from active pose to sitting on the card edge.
-    let sprite = mascot::sprite(if open { mascot::Pose::Sitting } else { pose }, dark, 48.0)
+    let sprite = mascot::sprite(if open { mascot::Pose::Sitting } else { pose }, dark, &s.cfg.accent, 48.0)
         .key("activity-mascot")
         .pin(Some(0.0), Some(0.0), None, None)
         .offset(if open { 4.0 } else { 0.0 }, 0.0)
