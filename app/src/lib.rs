@@ -116,7 +116,6 @@ pub(crate) struct State {
     /// The chat being renamed in the sidebar.
     renaming: Option<String>,
     rename: TextEdit,
-    cron_form: CronForm,
     /// The Skills page's search field.
     skill_filter: TextEdit,
     skill_group: SkillGroup,
@@ -221,46 +220,6 @@ pub(crate) enum Page {
     Skills,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum TriggerKind {
-    #[default]
-    Schedule,
-    Webhook,
-    HttpWatch,
-    FileWatch,
-    CommandWatch,
-    Event,
-    Email,
-}
-
-impl TriggerKind {
-    const ALL: &[TriggerKind] = &[
-        TriggerKind::Schedule,
-        TriggerKind::Webhook,
-        TriggerKind::HttpWatch,
-        TriggerKind::FileWatch,
-        TriggerKind::CommandWatch,
-        TriggerKind::Event,
-        TriggerKind::Email,
-    ];
-
-    fn as_str(self) -> &'static str {
-        match self {
-            TriggerKind::Schedule => "schedule",
-            TriggerKind::Webhook => "webhook",
-            TriggerKind::HttpWatch => "http_watch",
-            TriggerKind::FileWatch => "file_watch",
-            TriggerKind::CommandWatch => "command_watch",
-            TriggerKind::Event => "event",
-            TriggerKind::Email => "email",
-        }
-    }
-
-    fn label(self) -> &'static str {
-        trigger_label(self.as_str())
-    }
-}
-
 fn trigger_label(kind: &str) -> &'static str {
     match kind {
         "schedule" => "Schedule",
@@ -271,179 +230,6 @@ fn trigger_label(kind: &str) -> &'static str {
         "event" => "Event",
         "email" => "Email",
         _ => "Schedule",
-    }
-}
-
-const HTTP_MODES: &[&str] = &["auto", "rss", "hash"];
-const CMD_MATCHES: &[&str] = &["non_empty", "non_zero", "changed"];
-const EVENT_KINDS: &[&str] = &["server.started", "job.failed", "job.succeeded", "session.completed"];
-
-struct CronForm {
-    open: bool,
-    trigger: TriggerKind,
-    name: TextEdit,
-    prompt: TextEdit,
-    cooldown: TextEdit,
-    notify_phone: bool,
-    // Schedule
-    schedule: TextEdit,
-    check_cmd: TextEdit,
-    // Webhook
-    webhook_slug: TextEdit,
-    webhook_filter: TextEdit,
-    // URL watch
-    http_url: TextEdit,
-    http_interval: TextEdit,
-    http_mode: usize,
-    // File watch
-    file_path: TextEdit,
-    file_extensions: TextEdit,
-    // Command watch
-    cmd_command: TextEdit,
-    cmd_interval: TextEdit,
-    cmd_match: usize,
-    // Event
-    event_kind: usize,
-    // Email
-    email_host: TextEdit,
-    email_port: TextEdit,
-    email_username: TextEdit,
-    email_password: TextEdit,
-    email_mailbox: TextEdit,
-    email_from: TextEdit,
-    email_subject: TextEdit,
-    email_interval: TextEdit,
-    /// `Cron::added` when the form was last cleared.
-    seen: u64,
-}
-
-impl Default for CronForm {
-    fn default() -> Self {
-        CronForm {
-            open: false,
-            trigger: TriggerKind::Schedule,
-            name: TextEdit::new(""),
-            prompt: TextEdit::new(""),
-            cooldown: TextEdit::new(""),
-            notify_phone: true,
-            schedule: TextEdit::new(""),
-            check_cmd: TextEdit::new(""),
-            webhook_slug: TextEdit::new(""),
-            webhook_filter: TextEdit::new(""),
-            http_url: TextEdit::new(""),
-            http_interval: TextEdit::new("900"),
-            http_mode: 0,
-            file_path: TextEdit::new(""),
-            file_extensions: TextEdit::new(""),
-            cmd_command: TextEdit::new(""),
-            cmd_interval: TextEdit::new("300"),
-            cmd_match: 0,
-            event_kind: 0,
-            email_host: TextEdit::new(""),
-            email_port: TextEdit::new("993"),
-            email_username: TextEdit::new(""),
-            email_password: TextEdit::new(""),
-            email_mailbox: TextEdit::new("INBOX"),
-            email_from: TextEdit::new(""),
-            email_subject: TextEdit::new(""),
-            email_interval: TextEdit::new("300"),
-            seen: 0,
-        }
-    }
-}
-
-impl CronForm {
-    fn parse_u64(s: &str, fallback: u64) -> u64 {
-        s.trim().parse::<u64>().ok().filter(|&v| v > 0).unwrap_or(fallback)
-    }
-
-    fn is_ready(&self) -> bool {
-        if self.prompt.text.trim().is_empty() {
-            return false;
-        }
-        match self.trigger {
-            TriggerKind::Schedule => !self.schedule.text.trim().is_empty(),
-            TriggerKind::Webhook => true,
-            TriggerKind::HttpWatch => !self.http_url.text.trim().is_empty(),
-            TriggerKind::FileWatch => !self.file_path.text.trim().is_empty(),
-            TriggerKind::CommandWatch => !self.cmd_command.text.trim().is_empty(),
-            TriggerKind::Event => true,
-            TriggerKind::Email => {
-                !self.email_host.text.trim().is_empty()
-                    && !self.email_username.text.trim().is_empty()
-                    && !self.email_password.text.is_empty()
-            }
-        }
-    }
-
-    fn to_request(&self) -> hermes::CreateAutomation {
-        use serde_json::json;
-        let trigger_config = match self.trigger {
-            TriggerKind::Schedule => json!({}),
-            TriggerKind::Webhook => json!({
-                "slug": self.webhook_slug.text.trim(),
-                "filter": self.webhook_filter.text.trim(),
-            }),
-            TriggerKind::HttpWatch => json!({
-                "url": self.http_url.text.trim(),
-                "interval_seconds": Self::parse_u64(&self.http_interval.text, 900),
-                "mode": HTTP_MODES.get(self.http_mode).copied().unwrap_or("auto"),
-            }),
-            TriggerKind::FileWatch => {
-                let extensions: Vec<String> = self
-                    .file_extensions
-                    .text
-                    .split(',')
-                    .map(|ext| ext.trim())
-                    .filter(|ext| !ext.is_empty())
-                    .map(|ext| if ext.starts_with('.') { ext.to_owned() } else { format!(".{ext}") })
-                    .collect();
-                json!({
-                    "path": self.file_path.text.trim(),
-                    "extensions": extensions,
-                    "recursive": false,
-                })
-            }
-            TriggerKind::CommandWatch => json!({
-                "command": self.cmd_command.text.trim(),
-                "interval_seconds": Self::parse_u64(&self.cmd_interval.text, 300),
-                "match": CMD_MATCHES.get(self.cmd_match).copied().unwrap_or("non_empty"),
-            }),
-            TriggerKind::Event => json!({
-                "event": EVENT_KINDS.get(self.event_kind).copied().unwrap_or("server.started"),
-            }),
-            TriggerKind::Email => {
-                let mailbox = self.email_mailbox.text.trim();
-                json!({
-                    "host": self.email_host.text.trim(),
-                    "port": Self::parse_u64(&self.email_port.text, 993),
-                    "tls": true,
-                    "username": self.email_username.text.trim(),
-                    "password": self.email_password.text.clone(),
-                    "mailbox": if mailbox.is_empty() { "INBOX" } else { mailbox },
-                    "from_filter": self.email_from.text.trim(),
-                    "subject_filter": self.email_subject.text.trim(),
-                    "interval_seconds": Self::parse_u64(&self.email_interval.text, 300),
-                })
-            }
-        };
-        let cooldown_seconds = self.cooldown.text.trim().parse::<u64>().unwrap_or(0);
-        let (schedule, check_cmd) = if self.trigger == TriggerKind::Schedule {
-            (self.schedule.text.clone(), self.check_cmd.text.clone())
-        } else {
-            (String::new(), String::new())
-        };
-        hermes::CreateAutomation {
-            name: self.name.text.clone(),
-            trigger_type: self.trigger.as_str().into(),
-            trigger_config,
-            schedule,
-            prompt: self.prompt.text.clone(),
-            check_cmd,
-            script_only: false,
-            cooldown_seconds,
-            deliver_push: self.notify_phone,
-        }
     }
 }
 
@@ -994,11 +780,6 @@ impl State {
             self.open(Some(id));
         }
         self.post_notices();
-        if self.h.cron.added != self.cron_form.seen {
-            self.workspace.filter = 0;
-            // A task was created: close and clear the form.
-            self.cron_form = CronForm { seen: self.h.cron.added, ..Default::default() };
-        }
         self.save_cache();
         changed
     }
@@ -3742,8 +3523,8 @@ fn cron_page(s: &State, k: &Kit) -> El {
     let c = &k.c;
     let cron = &s.h.cron;
     let mut body = workspace::body(s).child(workspace::automation_head(s, k).key("cron-head"));
-    if s.cron_form.open {
-        return workspace::scroll(body.child(cron_form(s,k).key("cron-form"))).key("cron-editor");
+    if s.workspace.planning {
+        return workspace::scroll(body.child(workspace::automation_setup(s,k).key("automation-setup"))).key("cron-editor");
     }
     if let Some(e) = &cron.error {
         body = body.child(text(e.clone()).font(k.ty.small).color(c.danger.fg).wrap_anywhere().selectable(true).key("cron-error"));
@@ -3751,7 +3532,7 @@ fn cron_page(s: &State, k: &Kit) -> El {
     if !cron.loaded {
         body = body.child(row().w_full().center().py(40.0).child(rune_kit::Spinner::new().build(k)).key("cron-loading"));
     } else if cron.jobs.is_empty() && cron.error.is_none() {
-        body = body.child(workspace::empty(k,&CLOCK,"No automations yet","Create an automation to run a task on a schedule or event.").key("cron-empty"));
+        body = body.child(workspace::empty(k,&CLOCK,"No automations yet","Describe a task here or ask in any chat to set it up.").key("cron-empty"));
     }
     // Each task's runs (Hermes titles them "<task name> · <when>"), newest first.
     // Runs that never got a message (a task whose script found nothing to do) are left out.
@@ -4417,313 +4198,6 @@ fn skill_card(s: &State, x: &hermes::Skill, k: &Kit) -> El {
         card = card.child(text(meta.join("  ·  ")).font(k.ty.small).color(c.text_faint).wrap_anywhere());
     }
     card
-}
-
-fn cron_form(s: &State, k: &Kit) -> El {
-    let c = &k.c;
-    let f = &s.cron_form;
-    let label = |t: &str| text(t.to_owned()).font(k.ty.small_medium).color(c.text_muted).wrap_anywhere();
-    let ready = f.is_ready() && s.h.conn == Conn::Connected && !s.h.cron.adding;
-
-    let mut triggers = row().w_full().gap(6.0).flex_wrap().key("cron-triggers");
-    for &kind in TriggerKind::ALL {
-        let active = f.trigger == kind;
-        triggers = triggers.child(
-            Button::new(kind.label())
-                .variant(if active { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut State| s.cron_form.trigger = kind)
-                .build(k)
-                .key(format!("trigger-{}", kind.as_str())),
-        );
-    }
-
-    let mut form = workspace::surface(s,k)
-        .gap(9.0)
-        .child(text("New automation").font(k.ty.body_medium).color(c.text_base))
-        .child(label("Trigger"))
-        .child(triggers)
-        .child(label("Name").pt(4.0))
-        .child(TextInput::new(&f.name).placeholder("Morning briefing").width(None).on_edit(|s: &mut State| &mut s.cron_form.name).build(k).key("cron-name"));
-
-    let trigger_fields = match f.trigger {
-        TriggerKind::Schedule => col().w_full().gap(6.0)
-                .child(label("Schedule").pt(4.0))
-                .child(
-                    TextInput::new(&f.schedule)
-                        .placeholder("0 9 * * *")
-                        .width(None)
-                        .on_edit(|s: &mut State| &mut s.cron_form.schedule)
-                        .build(k)
-                        .key("cron-schedule"),
-                )
-                .child(label("Enter a cron schedule or a one-time ISO date and time."))
-                .child(label("Pre-check command (optional)").pt(4.0))
-                .child(label("Only run when the command prints output."))
-                .child(
-                    TextInput::new(&f.check_cmd)
-                        .placeholder("Command")
-                        .width(None)
-                        .on_edit(|s: &mut State| &mut s.cron_form.check_cmd)
-                        .build(k)
-                        .key("cron-check-cmd"),
-                ),
-        TriggerKind::Webhook => col().w_full().gap(6.0)
-                .child(label("Hook path name (optional)").pt(4.0))
-                .child(
-                    TextInput::new(&f.webhook_slug)
-                        .placeholder("github-pr")
-                        .width(None)
-                        .on_edit(|s: &mut State| &mut s.cron_form.webhook_slug)
-                        .build(k)
-                        .key("webhook-slug"),
-                )
-                .child(label("Payload filter (optional)").pt(4.0))
-                .child(
-                    TextInput::new(&f.webhook_filter)
-                        .placeholder("action=opened")
-                        .width(None)
-                        .on_edit(|s: &mut State| &mut s.cron_form.webhook_filter)
-                        .build(k)
-                        .key("webhook-filter"),
-                ),
-        TriggerKind::HttpWatch => {
-            let mode = workspace::choices(k,&["Auto", "RSS / Atom", "Page hash"],f.http_mode,|s,i| s.cron_form.http_mode = i.min(2))
-                .key("http-mode");
-            col().w_full().gap(6.0)
-                .child(label("URL").pt(4.0))
-                .child(
-                    TextInput::new(&f.http_url)
-                        .placeholder("https://example.com/feed.xml")
-                        .width(None)
-                        .on_edit(|s: &mut State| &mut s.cron_form.http_url)
-                        .build(k)
-                        .key("http-url"),
-                )
-                .child(label("Check every (seconds)").pt(4.0))
-                .child(
-                    TextInput::new(&f.http_interval)
-                        .placeholder("900")
-                        .width(None)
-                        .on_edit(|s: &mut State| &mut s.cron_form.http_interval)
-                        .build(k)
-                        .key("http-interval"),
-                )
-                .child(label("Mode").pt(4.0))
-                .child(mode)
-        }
-        TriggerKind::FileWatch => col().w_full().gap(6.0)
-                .child(label("Folder or file path").pt(4.0))
-                .child(
-                    TextInput::new(&f.file_path)
-                        .placeholder("/home/admin/Downloads")
-                        .width(None)
-                        .on_edit(|s: &mut State| &mut s.cron_form.file_path)
-                        .build(k)
-                        .key("file-path"),
-                )
-                .child(label("File extensions (optional)").pt(4.0))
-                .child(
-                    TextInput::new(&f.file_extensions)
-                        .placeholder(".pdf, .csv")
-                        .width(None)
-                        .on_edit(|s: &mut State| &mut s.cron_form.file_extensions)
-                        .build(k)
-                        .key("file-extensions"),
-                ),
-        TriggerKind::CommandWatch => {
-            let match_mode = workspace::choices(k,&["Has output", "Non-zero exit", "Changed"],f.cmd_match,|s,i| s.cron_form.cmd_match = i.min(2))
-                .key("cmd-match");
-            col().w_full().gap(6.0)
-                .child(label("Command").pt(4.0))
-                .child(
-                    TextInput::new(&f.cmd_command)
-                        .placeholder("df -h /")
-                        .width(None)
-                        .on_edit(|s: &mut State| &mut s.cron_form.cmd_command)
-                        .build(k)
-                        .key("cmd-command"),
-                )
-                .child(label("Check every (seconds)").pt(4.0))
-                .child(
-                    TextInput::new(&f.cmd_interval)
-                        .placeholder("300")
-                        .width(None)
-                        .on_edit(|s: &mut State| &mut s.cron_form.cmd_interval)
-                        .build(k)
-                        .key("cmd-interval"),
-                )
-                .child(label("Wake when").pt(4.0))
-                .child(match_mode)
-        }
-        TriggerKind::Event => {
-            let event_pick = workspace::choices(k,&["Server started", "Job failed", "Job succeeded", "Chat finished"],f.event_kind,|s,i| s.cron_form.event_kind = i.min(3))
-                .key("event-kind");
-            col().w_full().gap(6.0).child(label("Event").pt(4.0)).child(event_pick)
-        }
-        TriggerKind::Email => col().w_full().gap(6.0)
-                .child(
-                    (if s.narrow.get() { col() } else { row() })
-                        .w_full()
-                        .gap(8.0)
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .gap(4.0)
-                                .child(label("IMAP host"))
-                                .child(
-                                    TextInput::new(&f.email_host)
-                                        .placeholder("imap.gmail.com")
-                                        .width(None)
-                                        .on_edit(|s: &mut State| &mut s.cron_form.email_host)
-                                        .build(k)
-                                        .key("email-host"),
-                                ),
-                        )
-                        .child(
-                            (if s.narrow.get() { col().w_full() } else { col().w(96.0) })
-                                .gap(4.0)
-                                .child(label("Port"))
-                                .child(
-                                    TextInput::new(&f.email_port)
-                                        .placeholder("993")
-                                        .width(None)
-                                        .on_edit(|s: &mut State| &mut s.cron_form.email_port)
-                                        .build(k)
-                                        .key("email-port"),
-                                ),
-                        ),
-                )
-                .child(label("Email / username").pt(4.0))
-                .child(
-                    TextInput::new(&f.email_username)
-                        .placeholder("you@example.com")
-                        .width(None)
-                        .on_edit(|s: &mut State| &mut s.cron_form.email_username)
-                        .build(k)
-                        .key("email-username"),
-                )
-                .child(label("App password").pt(4.0))
-                .child(
-                    TextInput::new(&f.email_password)
-                        .placeholder("App password")
-                        .secure()
-                        .width(None)
-                        .on_edit(|s: &mut State| &mut s.cron_form.email_password)
-                        .build(k)
-                        .key("email-password"),
-                )
-                .child(
-                    (if s.narrow.get() { col() } else { row() })
-                        .w_full()
-                        .gap(8.0)
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .gap(4.0)
-                                .child(label("Mailbox"))
-                                .child(
-                                    TextInput::new(&f.email_mailbox)
-                                        .placeholder("INBOX")
-                                        .width(None)
-                                        .on_edit(|s: &mut State| &mut s.cron_form.email_mailbox)
-                                        .build(k)
-                                        .key("email-mailbox"),
-                                ),
-                        )
-                        .child(
-                            (if s.narrow.get() { col().w_full() } else { col().w(160.0) })
-                                .gap(4.0)
-                                .child(label("Check every (seconds)"))
-                                .child(
-                                    TextInput::new(&f.email_interval)
-                                        .placeholder("300")
-                                        .width(None)
-                                        .on_edit(|s: &mut State| &mut s.cron_form.email_interval)
-                                        .build(k)
-                                        .key("email-interval"),
-                                ),
-                        ),
-                )
-                .child(label("From filter (optional)").pt(4.0))
-                .child(
-                    TextInput::new(&f.email_from)
-                        .placeholder("alerts@example.com")
-                        .width(None)
-                        .on_edit(|s: &mut State| &mut s.cron_form.email_from)
-                        .build(k)
-                        .key("email-from"),
-                )
-                .child(label("Subject filter (optional)").pt(4.0))
-                .child(
-                    TextInput::new(&f.email_subject)
-                        .placeholder("Invoice")
-                        .width(None)
-                        .on_edit(|s: &mut State| &mut s.cron_form.email_subject)
-                        .build(k)
-                        .key("email-subject"),
-                ),
-    };
-
-    form = form
-        .child(trigger_fields.key(format!("cron-fields-{}", f.trigger.as_str())))
-        .child(label("Prompt").pt(4.0))
-        .child(
-            TextArea::new(&f.prompt)
-                .placeholder("Describe the task")
-                .auto_grow(3, 10)
-                .return_inserts_newline(true)
-                .width(None)
-                .on_edit(|s: &mut State| &mut s.cron_form.prompt)
-                .build(k)
-                .key("cron-prompt"),
-        )
-        .child(label("Cooldown (seconds, optional)").pt(4.0))
-        .child(
-            TextInput::new(&f.cooldown)
-                .placeholder("60")
-                .width(None)
-                .on_edit(|s: &mut State| &mut s.cron_form.cooldown)
-                .build(k)
-                .key("cron-cooldown"),
-        )
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .pt(6.0)
-                .gap(8.0)
-                .child(label("Notify on phone").grow(1.0))
-                .child(
-                    Switch::new(f.notify_phone)
-                        .label("Notify on phone")
-                        .hide_label()
-                        .on_toggle(|s: &mut State| s.cron_form.notify_phone = !s.cron_form.notify_phone)
-                        .build(k)
-                        .key("cron-deliver-push"),
-                ),
-        );
-
-    if let Some(e) = &s.h.cron.add_error {
-        form = form.child(text(e.clone()).font(k.ty.small).color(c.danger.fg).wrap_anywhere().selectable(true).key("cron-form-error"));
-    }
-    let create = Button::new(if s.h.cron.adding { "Creating…" } else { "Create" }).variant(ButtonVariant::Contrast).control_size(ControlSize::Small);
-    let create = if ready {
-        create.on_press(|s: &mut State| {
-            let req = s.cron_form.to_request();
-            s.h.cron_add_automation(req);
-        })
-    } else {
-        create
-    };
-    form.child(
-        row()
-            .gap(8.0)
-            .pt(6.0)
-            .child(create.build(k).key("cron-create"))
-            .child(Button::new("Cancel").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(|s: &mut State| s.cron_form = CronForm { seen: s.cron_form.seen, ..Default::default() }).build(k).key("cron-cancel"))
-            .key("cron-actions"),
-    )
 }
 
 // ------------------------------------------------------------------------------------ settings
@@ -6263,7 +5737,6 @@ fn new_state(net: Net, cfg: Config) -> State {
         confirm_remove_provider: None,
         provider_form_seq: 0,
         rename: TextEdit::new(""),
-        cron_form: CronForm::default(),
         skill_filter: TextEdit::new(""),
         skill_group: SkillGroup::default(),
         skill_status: SkillStatus::default(),

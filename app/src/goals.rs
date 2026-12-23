@@ -6,12 +6,7 @@ pub(super) struct Form {
     project: String,
     tab: String,
     selected: String,
-    mode: String,
-    deps: Vec<String>,
-    objective: TextEdit,
-    criteria: TextEdit,
-    priority: TextEdit,
-    trigger: TextEdit,
+    idea: TextEdit,
     budget: TextEdit,
     memory: TextEdit,
     daily: TextEdit,
@@ -24,12 +19,7 @@ impl Default for Form {
             project: String::new(),
             tab: String::new(),
             selected: String::new(),
-            mode: "autonomous".into(),
-            deps: vec![],
-            objective: TextEdit::new(""),
-            criteria: TextEdit::new(""),
-            priority: TextEdit::new("5"),
-            trigger: TextEdit::new(""),
+            idea: TextEdit::new(""),
             budget: TextEdit::new("150000"),
             memory: TextEdit::new(""),
             daily: TextEdit::new("500000"),
@@ -87,7 +77,6 @@ fn send(s: &mut State, action: &str) {
     let f = &s.goal_form;
     let mut params = json!({"project_id":f.project,"goal_id":f.selected,"action":action});
     let fields: &[(&str, &TextEdit)] = match action {
-        "create" => &[("budget", &f.budget), ("priority", &f.priority)],
         "settings" => &[("daily", &f.daily), ("parallel", &f.parallel)],
         "resume" => &[("budget", &f.budget)],
         _ => &[],
@@ -100,23 +89,36 @@ fn send(s: &mut State, action: &str) {
         params[*name] = json!(n);
     }
     match action {
-        "create" => {
-            if f.objective.text.trim().is_empty() {
-                s.h.toast("Enter an objective", true);
+        "wayfinder" => {
+            if f.idea.text.trim().is_empty() {
+                s.h.toast("Describe your idea first", true);
                 return;
             }
-            params["objective"] = json!(f.objective.text);
-            params["criteria"] = json!(f.criteria.text);
-            params["mode"] = json!(f.mode);
-            params["dependencies"] = json!(f.deps);
-            params["trigger"] = json!(f.trigger.text);
+            params["idea"] = json!(f.idea.text);
         }
         "settings" => params["memory"] = json!(f.memory.text),
         "resume" => params["answer"] = json!(f.answer.text),
         _ => {}
     }
+    if action == "resume"
+        && f.answer.text.trim().is_empty()
+        && s.h
+            .projects
+            .list
+            .iter()
+            .find(|p| p.id == f.project)
+            .and_then(|p| {
+                list(&p.board, "goals")
+                    .iter()
+                    .find(|g| g["id"] == f.selected)
+            })
+            .is_some_and(|g| !val(&g["map"], "question").is_empty())
+    {
+        s.h.toast("Enter your answer first", true);
+        return;
+    }
     s.h.goal_command(params);
-    if action == "create" || action == "settings" {
+    if action == "wayfinder" || action == "resume" || action == "settings" {
         s.goal_form.tab.clear();
     }
 }
@@ -159,7 +161,12 @@ fn item(s: &State, k: &Kit, p: &Project, g: &Value, inbox: bool) -> El {
     let tab = if inbox { "inbox" } else { "detail" };
     let expanded = f.tab == tab && f.selected == gid;
     let status = val(g, "status");
+    let map = &g["map"];
+    let planning = map.is_object();
     let label = match status {
+        "paused" if planning => "Ready",
+        "completed" if planning => "Plan ready",
+        "blocked" if planning && !val(map, "question").is_empty() => "Your turn",
         "running" => "Running",
         "blocked" => "Blocked",
         "completed" => "Completed",
@@ -202,7 +209,24 @@ fn item(s: &State, k: &Kit, p: &Project, g: &Value, inbox: bool) -> El {
             .color(k.c.text_base)
             .wrap_anywhere(),
     );
-    if !inbox {
+    if planning {
+        let tickets = list(map, "tickets");
+        let done = tickets
+            .iter()
+            .filter(|t| t["resolution"].is_string())
+            .count();
+        box_ = box_.child(caption(
+            k,
+            format!(
+                "Wayfinder · {done}/{} decisions · {} tokens",
+                tickets.len(),
+                g["used"]
+            ),
+        ));
+        if !val(map, "destination").is_empty() {
+            box_ = box_.child(caption(k, val(map, "destination")).selectable(true));
+        }
+    } else if !inbox {
         box_ = box_.child(caption(
             k,
             format!(
@@ -211,58 +235,126 @@ fn item(s: &State, k: &Kit, p: &Project, g: &Value, inbox: bool) -> El {
             ),
         ));
     }
-    if !val(g, "note").is_empty() && (expanded || inbox) {
+    if !val(g, "note").is_empty() && (expanded || inbox || planning) {
         box_ = box_.child(caption(k, val(g, "note")).selectable(true));
     }
     if expanded {
-        box_ = box_.child(caption(
-            k,
-            format!(
-                "{} · {} · {} verified runs · {}",
-                val(g, "mode"),
-                val(g, "phase"),
-                g["runs"],
-                val(g, "model")
-            ),
-        ));
-        for (key, title) in [
-            ("trigger", "Repeat"),
-            ("criteria", "Success"),
-            ("checkpoint", "Progress"),
-            ("decision", "Answer"),
-            ("evidence", "Evidence"),
-        ] {
-            if !val(g, key).is_empty() && g[key] != g["note"] {
-                box_ = box_.child(caption(k, format!("{title} · {}", val(g, key))).selectable(true))
+        if planning {
+            if !val(map, "notes").is_empty() {
+                box_ = box_.child(caption(k, val(map, "notes")).selectable(true));
             }
-        }
-        for dep in list(&p.board, "goals")
-            .iter()
-            .filter(|d| list(g, "dependencies").contains(&d["id"]))
-        {
+            let tickets = list(map, "tickets");
+            for t in tickets {
+                let pending = list(t, "requires")
+                    .iter()
+                    .filter(|name| {
+                        !tickets
+                            .iter()
+                            .any(|x| x["title"] == **name && x["resolution"].is_string())
+                    })
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>();
+                let state = if t["resolution"].is_string() {
+                    "Decided".to_string()
+                } else if pending.is_empty() {
+                    "Ready".to_string()
+                } else {
+                    format!("Waiting for {}", pending.join(", "))
+                };
+                box_ = box_.child(
+                    caption(
+                        k,
+                        format!("{} · {} · {}", state, val(t, "kind"), val(t, "title")),
+                    )
+                    .selectable(true),
+                );
+                if let Some(answer) = t["resolution"].as_str() {
+                    box_ = box_.child(caption(k, answer).selectable(true));
+                }
+            }
+            for (key, label) in [("fog", "Not yet specified"), ("excluded", "Out of scope")] {
+                for line in list(map, key).iter().filter_map(Value::as_str) {
+                    box_ = box_.child(caption(k, format!("{label} · {line}")).selectable(true));
+                }
+            }
+            for turn in list(map, "dialogue") {
+                box_ = box_.child(caption(
+                    k,
+                    format!("{}\n{}", val(turn, "question"), val(turn, "answer")),
+                ));
+            }
+        } else {
             box_ = box_.child(caption(
                 k,
                 format!(
-                    "Requires · {} ({})",
-                    val(dep, "objective"),
-                    val(dep, "status")
+                    "{} · {} · {} verified runs · {}",
+                    val(g, "mode"),
+                    val(g, "phase"),
+                    g["runs"],
+                    val(g, "model")
                 ),
             ));
+            for (key, title) in [
+                ("trigger", "Repeat"),
+                ("criteria", "Success"),
+                ("checkpoint", "Progress"),
+                ("decision", "Answer"),
+                ("evidence", "Evidence"),
+            ] {
+                if !val(g, key).is_empty() && g[key] != g["note"] {
+                    box_ = box_
+                        .child(caption(k, format!("{title} · {}", val(g, key))).selectable(true))
+                }
+            }
+            for dep in list(&p.board, "goals")
+                .iter()
+                .filter(|d| list(g, "dependencies").contains(&d["id"]))
+            {
+                box_ = box_.child(caption(
+                    k,
+                    format!(
+                        "Requires · {} ({})",
+                        val(dep, "objective"),
+                        val(dep, "status")
+                    ),
+                ));
+            }
         }
         let mut actions = buttons();
         if matches!(status, "blocked" | "paused") {
-            box_ = box_
-                .child(field!(k, f, answer, "Decision or guidance"))
-                .child(caption(k, "Total goal budget in tokens"))
-                .child(field!(k, f, budget, "Token budget"));
-            actions = actions.child(btn(k, "Resume", true, |s| send(s, "resume")));
+            let asking = !val(map, "question").is_empty();
+            if asking || !planning {
+                box_ = box_.child(field!(k, f, answer, "Your answer"));
+            }
+            if !planning || g["used"].as_u64() >= g["budget"].as_u64() {
+                box_ = box_
+                    .child(caption(k, "Lifetime token budget"))
+                    .child(field!(k, f, budget, "Token budget"));
+            }
+            let label = if asking {
+                "Send answer"
+            } else if planning {
+                "Continue Wayfinder"
+            } else {
+                "Resume"
+            };
+            actions = actions.child(btn(k, label, true, |s| send(s, "resume")));
         } else if status == "proposed" {
             actions = actions.child(btn(k, "Approve & start", true, |s| send(s, "approve")));
         } else if matches!(status, "queued" | "running" | "waiting") {
             actions = actions.child(btn(k, "Pause", false, |s| send(s, "pause")));
         }
         if !matches!(status, "completed" | "cancelled") {
-            actions = actions.child(btn(k, "Cancel goal", false, |s| send(s, "cancel")))
+            actions = actions.child(btn(
+                k,
+                if planning {
+                    "Cancel map"
+                } else {
+                    "Cancel goal"
+                },
+                false,
+                |s| send(s, "cancel"),
+            ))
         }
         let sid = val(g, "session").to_owned();
         if !sid.is_empty() {
@@ -285,7 +377,7 @@ pub(super) fn panel(s: &State, k: &Kit, p: &Project) -> El {
     };
     let mut nav = buttons();
     for (key, label) in [
-        ("new", "+ Goal"),
+        ("new", "Wayfinder"),
         ("settings", "Memory & limits"),
         ("activity", "Activity"),
     ] {
@@ -308,60 +400,17 @@ pub(super) fn panel(s: &State, k: &Kit, p: &Project) -> El {
         .child(nav);
     if tab == "new" {
         body = body
-            .child(caption(k, "Objective"))
+            .child(caption(k, "What are you trying to figure out? Wayfinder will ask questions and map the decisions before any implementation."))
             .child(
-                TextArea::new(&f.objective)
+                TextArea::new(&f.idea)
                     .auto_grow(2, 6)
                     .return_inserts_newline(true)
                     .width(None)
-                    .on_edit(|s: &mut State| &mut s.goal_form.objective)
+                    .on_edit(|s: &mut State| &mut s.goal_form.idea)
                     .build(k)
-                    .key("goal-objective"),
+                    .key("wayfinder-idea"),
             )
-            .child(caption(k, "Success criteria (optional)"))
-            .child(
-                TextArea::new(&f.criteria)
-                    .auto_grow(2, 6)
-                    .return_inserts_newline(true)
-                    .width(None)
-                    .on_edit(|s: &mut State| &mut s.goal_form.criteria)
-                    .build(k)
-                    .key("goal-criteria"),
-            )
-            .child(caption(k, "Autonomy"));
-        let mut modes = buttons();
-        for mode in ["manual", "assisted", "autonomous"] {
-            modes = modes.child(btn(k, mode, f.mode == mode, move |s| {
-                s.goal_form.mode = mode.into()
-            }))
-        }
-        body=body.child(modes).child(caption(k,match f.mode.as_str(){"manual"=>"Start each step yourself.","assisted"=>"Review the plan and approve each step.",_=>"Runs until verified, blocked or out of budget."}))
-            .child(caption(k,"Lifetime token budget")).child(field!(k,f,budget,"Tokens"))
-            .child(caption(k,"Priority · 1 to 10, highest first")).child(field!(k,f,priority,"Priority"))
-            .child(caption(k,"Repeat · five cron fields (server time), server.started, session.completed, job.succeeded or job.failed"))
-            .child(field!(k,f,trigger,"Leave empty to run once"));
-        for g in goals.iter().filter(|g| g["status"] != "cancelled") {
-            let id = val(g, "id").to_owned();
-            let selected = f.deps.contains(&id);
-            body = body.child(caption(k, val(g, "objective"))).child(btn(
-                k,
-                if selected {
-                    "Prerequisite ✓"
-                } else {
-                    "Require first"
-                },
-                selected,
-                move |s| {
-                    let d = &mut s.goal_form.deps;
-                    if selected {
-                        d.retain(|x| x != &id)
-                    } else {
-                        d.push(id.clone())
-                    }
-                },
-            ));
-        }
-        body = body.child(btn(k, "Create goal", true, |s| send(s, "create")));
+            .child(btn(k, "Start Wayfinder", true, |s| send(s, "wayfinder")));
     } else if tab == "settings" {
         body = body
             .child(caption(

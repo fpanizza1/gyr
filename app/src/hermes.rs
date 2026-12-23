@@ -620,7 +620,6 @@ enum Pending {
     Fork { parent: String },
     CronList,
     CronAct(String),
-    CronAdd,
     CronRun(String),
     SkillList,
     ProjectList,
@@ -676,19 +675,6 @@ pub struct CronJob {
     pub script_only: bool,
 }
 
-#[derive(Clone, Debug)]
-pub struct CreateAutomation {
-    pub name: String,
-    pub trigger_type: String,
-    pub trigger_config: Value,
-    pub schedule: String,
-    pub prompt: String,
-    pub check_cmd: String,
-    pub script_only: bool,
-    pub cooldown_seconds: u64,
-    pub deliver_push: bool,
-}
-
 #[derive(Default)]
 pub struct Cron {
     pub jobs: Vec<CronJob>,
@@ -696,9 +682,7 @@ pub struct Cron {
     pub loading: bool,
     pub error: Option<String>,
     pub busy: Vec<String>,
-    pub added: u64,
-    pub adding: bool,
-    pub add_error: Option<String>,
+
 }
 
 /// A skill installed on the Gyr backend (`skill.list`).
@@ -1782,50 +1766,6 @@ impl Hermes {
         }
     }
 
-    pub fn cron_add_automation(&mut self, req: CreateAutomation) {
-        self.cron.adding = true;
-        self.cron.add_error = None;
-        let trigger_type = non_empty(req.trigger_type).unwrap_or_else(|| "schedule".into());
-        let trigger_config = if req.trigger_config.is_object() {
-            req.trigger_config
-        } else {
-            json!({})
-        };
-        self.call(
-            "cron.create",
-            json!({
-                "name": req.name.trim(),
-                "trigger_type": trigger_type,
-                "trigger_config": trigger_config,
-                "schedule": req.schedule.trim(),
-                "prompt": req.prompt.trim(),
-                "check_cmd": req.check_cmd.trim(),
-                "script_only": req.script_only,
-                "cooldown_seconds": req.cooldown_seconds,
-                "deliver_push": req.deliver_push,
-            }),
-            Pending::CronAdd,
-        );
-    }
-
-    pub fn cron_add(&mut self, name: &str, schedule: &str, prompt: &str, deliver: &str) {
-        let deliver_push = deliver.trim().is_empty()
-            || deliver
-                .split(',')
-                .any(|d| d.trim().eq_ignore_ascii_case(DELIVER_HERE));
-        self.cron_add_automation(CreateAutomation {
-            name: name.to_owned(),
-            trigger_type: "schedule".into(),
-            trigger_config: json!({}),
-            schedule: schedule.to_owned(),
-            prompt: prompt.to_owned(),
-            check_cmd: String::new(),
-            script_only: false,
-            cooldown_seconds: 0,
-            deliver_push,
-        });
-    }
-
     pub fn cron_deliver_here(&mut self, job: &str) {
         self.cron.busy.push(job.to_owned());
         self.call(
@@ -2258,9 +2198,6 @@ impl Hermes {
                     Some(_) => Conn::Connecting { attempt: 0, last_error: Some(reason) },
                     None => Conn::Failed(reason),
                 };
-                if std::mem::take(&mut self.cron.adding) {
-                    self.cron.add_error = Some("The connection dropped before Gyr answered: check the list before creating it again".into());
-                }
                 for chat in self.chats.values_mut() {
                     chat.running = false;
                     chat.activity = None;
@@ -2653,11 +2590,6 @@ impl Hermes {
                 self.cron_refresh();
                 self.refresh_list();
             }
-            Pending::CronAdd => {
-                self.cron.adding = false;
-                self.cron.added += 1;
-                self.cron_refresh();
-            }
             Pending::SkillList => {
                 self.skills.loading = false;
                 self.skills.loaded = true;
@@ -2896,10 +2828,6 @@ impl Hermes {
                 self.cron.busy.retain(|j| *j != job);
                 self.toast(msg, true);
                 self.cron_refresh();
-            }
-            Pending::CronAdd => {
-                self.cron.adding = false;
-                self.cron.add_error = Some(msg);
             }
             Pending::SkillList => {
                 self.skills.loading = false;
@@ -3962,56 +3890,5 @@ mod tests {
         assert_eq!(wh.webhook_url, "/api/hooks/github-pr");
         assert_eq!(wh.webhook_secret, "s3cr3t");
         assert!(wh.script_only);
-    }
-
-    #[test]
-    fn cron_add_automation_and_wrapper_send_expected_payload() {
-        let mut h = Hermes::new(Net::start(|_| {}));
-        h.conn = Conn::Connected;
-        h.cron_add("Daily", "0 9 * * *", "Check disks", "");
-        let frame = h.sent.last().unwrap();
-        assert_eq!(frame["method"], "cron.create");
-        assert_eq!(
-            frame["params"],
-            json!({
-                "name": "Daily",
-                "trigger_type": "schedule",
-                "trigger_config": {},
-                "schedule": "0 9 * * *",
-                "prompt": "Check disks",
-                "check_cmd": "",
-                "script_only": false,
-                "cooldown_seconds": 0,
-                "deliver_push": true,
-            })
-        );
-
-        h.cron_add_automation(CreateAutomation {
-            name: " RSS ".into(),
-            trigger_type: "http_watch".into(),
-            trigger_config: json!({"url": "https://example.com/feed.xml", "interval_seconds": 600, "mode": "rss"}),
-            schedule: String::new(),
-            prompt: " Summarize ".into(),
-            check_cmd: String::new(),
-            script_only: false,
-            cooldown_seconds: 90,
-            deliver_push: false,
-        });
-        let frame2 = h.sent.last().unwrap();
-        assert_eq!(frame2["method"], "cron.create");
-        assert_eq!(
-            frame2["params"],
-            json!({
-                "name": "RSS",
-                "trigger_type": "http_watch",
-                "trigger_config": {"url": "https://example.com/feed.xml", "interval_seconds": 600, "mode": "rss"},
-                "schedule": "",
-                "prompt": "Summarize",
-                "check_cmd": "",
-                "script_only": false,
-                "cooldown_seconds": 90,
-                "deliver_push": false,
-            })
-        );
     }
 }

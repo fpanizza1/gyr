@@ -127,7 +127,7 @@ Server → Client live events (notifications, no `id`):
 - `POST /api/push/register` (also aliased at `POST /api/plugins/talaria/register`) — `{ device, token, key, name }` (32-byte base64 AES-256-GCM key for zero-knowledge push via relay)
 - `DELETE /api/push/register/:device` — Removes a registered phone
 
-## Project goals (v0.0.16)
+## Project planning
 
 A project returned by `project.list` includes a `board` with `goals`, shared `memory`, `parallel`, `daily`, UTC `day`, `used` tokens and up to 150 newest-first `history` records (millisecond timestamp, goal ID, text and token delta). Older servers omit this field. Refresh after a `projects.changed` event.
 
@@ -135,10 +135,12 @@ A project returned by `project.list` includes a `board` with `goals`, shared `me
 
 | action | Additional parameters |
 | --- | --- |
-| create | Required objective. Optional criteria, mode (manual, assisted, autonomous), priority (1–10), dependencies (existing goal IDs), budget (tokens), trigger (cron expression or lifecycle event). |
+| wayfinder | Required idea (1–2,000 characters). Starts a read-only planning session. |
 | settings | Optional memory (8,000 characters), parallel (1–4), daily (tokens). |
 | pause / cancel | goal_id |
 | resume | goal_id, optional answer and replacement lifetime budget |
 | approve | goal_id of a proposed follow-up |
+
+Manual `create` is retired. Wayfinder entries have a `map` with destination, notes, tickets, fog, excluded, question and dialogue. Ticket titles are unique within the map. Each ticket has a kind, prerequisite titles in `requires` and an optional resolution. A pending question requires an answer on resume. Resume a paused map to take the first ready ticket or clarify remaining fog. A completed map is a planning handoff. It never enters work or verification. Existing execution goals have no map.
 
 Goal status is proposed, waiting, queued, running, paused, blocked, completed or cancelled. Phase is plan, work or verify. The checkpoint, evidence, note, current session ID, completed run count and token usage persist in the project database. Higher priority runs first. Simple work can use the configured cheap model. Planning and verification use the default model.

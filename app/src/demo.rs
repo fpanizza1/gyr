@@ -12,13 +12,18 @@ use crate::net::Inbound;
 pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("demo", demo),
     ("projects", projects),
-    ("automation-list", |s| { cron(s); s.cron_form.open = false; }),
+    ("automation-list", |s| { cron(s); s.workspace.planning = false; }),
     ("project-detail", |s| {
         projects(s);
         s.workspace.project = Some("home".into());
         s.h.projects.list[0].board = json!({"daily":500000,"used":23700,"parallel":1,"goals":[
             {"id":"done","status":"completed","objective":"Document the backup procedure","priority":5,"used":12700,"budget":150000},
-            {"id":"live","status":"running","objective":"Verify the nightly backup report and email notification settings","priority":8,"used":11000,"budget":150000}
+            {"id":"live","status":"paused","objective":"Improve backup alerts","used":11000,"budget":150000,
+             "note":"Next · Who should receive alerts?",
+             "map":{"destination":"Notification policy for nightly backups","tickets":[
+                 {"title":"Which channels are available?","kind":"research","requires":[],"resolution":"Email and push notifications"},
+                 {"title":"Who should receive alerts?","kind":"grilling","requires":["Which channels are available?"]}
+             ]}}
         ]});
     }),
     ("welcome", connected),
@@ -509,9 +514,8 @@ fn cron(s: &mut State) {
     };
     s.h.sessions.push(row("c6", "", 0));
     s.h.sessions.push(row("c7", "[IMPORTANT: You are running as a scheduled cron job. There is no user present", 4));
-    s.cron_form.open = true;
-    s.cron_form.name = rune::TextEdit::new("Plant watering reminder");
-    s.cron_form.schedule = rune::TextEdit::new("0 19 * * 2,5");
+    s.workspace.planning = true;
+    s.workspace.idea = rune::TextEdit::new("Remind me to water the plants on Tuesdays and Fridays at 7 pm");
 }
 
 fn skills(s: &mut State) {
@@ -1346,16 +1350,6 @@ mod tests {
             let named = rt.state.h.chats["s1"].items.iter().any(|i| matches!(i, crate::hermes::Item::Error(e) if e.ends_with("precious")));
             assert_eq!(named, !arrived);
         }
-    }
-
-    #[test]
-    fn a_dropped_connection_unlocks_the_task_form() {
-        let mut rt = desktop(connected);
-        rt.update(|s, _| {
-            s.h.cron_add("t", "daily", "p", "");
-            s.on_inbound(Inbound::Disconnected { reason: "gone".into(), retry_in: Some(std::time::Duration::ZERO) });
-        });
-        assert!(!rt.state.h.cron.adding && rt.state.h.cron.add_error.is_some());
     }
 
     #[test]
@@ -2255,7 +2249,7 @@ mod tests {
         assert!(rt.presented("project-name").is_some());
 
         let mut rt=phone_on(cron);
-        rt.update(|s,_|s.cron_form.open=false);
+        rt.update(|s,_|s.workspace.planning=false);
         settle(&mut rt);
         assert!(text_shown(&rt,"Daily at 08:00"));
         let details=at(&rt,"job-details/a1");
@@ -2285,13 +2279,10 @@ mod tests {
             rt.set_touch_controls(true);
             rt.set_safe_area([28.,0.,24.,0.]);
             cron(&mut rt.state);
-            for &trigger in crate::TriggerKind::ALL {
-                rt.update(|s,_|s.cron_form.trigger=trigger);
-                settle(&mut rt);
-                check(&rt,width);
-            }
+            settle(&mut rt);
+            check(&rt,width);
             rt.update(|s,_|{
-                s.cron_form.open=false;
+                s.workspace.planning=false;
                 let job=&mut s.h.cron.jobs[0];
                 job.name="LongAutomationName".repeat(4);
                 job.trigger_summary="https://example.org/".to_owned()+&"path".repeat(18);
@@ -2319,7 +2310,11 @@ mod tests {
         fn scene(s: &mut State) {
             projects(s);
             s.h.projects.list[0].board = json!({"daily":500000,"used":3200,"parallel":1,"goals":[
-                {"id":"test","status":"blocked","objective":"Check backups","budget":150000,"note":"Which drive?"}
+                {"id":"test","status":"blocked","objective":"Check backups","budget":150000,"used":3200,"note":"Which drive?",
+                 "map":{"destination":"Backup policy","question":"Which drive?","tickets":[
+                     {"title":"Which drive?","kind":"grilling","requires":[]},
+                     {"title":"How much space?","kind":"task","requires":["Which drive?"]}
+                 ]}}
             ]});
         }
         for mut rt in [phone_on(scene), desktop(scene)] {
@@ -2332,7 +2327,7 @@ mod tests {
             tap(&mut rt, project);
             let new = at(&rt, "goals-new-home");
             tap(&mut rt, new);
-            assert!(rt.presented("goal-objective").is_some());
+            assert!(rt.presented("wayfinder-idea").is_some());
         }
     }
 
@@ -2460,7 +2455,7 @@ mod tests {
         );
 
         assert!(text_shown(&rt, "Automations"));
-        assert!(text_shown(&rt, "New automation"));
+        assert!(text_shown(&rt, "Plan automation"));
         assert!(rt.presented("scheduled").is_some(), "sidebar row keeps 'scheduled' key");
 
         assert!(rt.presented("trigger-badge/j-sched").is_some());
@@ -2486,126 +2481,35 @@ mod tests {
     }
 
     #[test]
-    fn automation_form_switches_triggers_and_submits_create_payload() {
-        let mut rt = desktop(connected);
-        rt.update(|s, _| s.open_cron());
-        let list_id = rt.state.h.last_id();
-        answer(&mut rt, list_id, json!({"jobs": []}));
-        assert!(text_shown(&rt, "No automations yet"));
-
-        rt.update(|s, _| s.cron_form.open = true);
-        settle(&mut rt);
-        assert!(rt.presented("cron-schedule").is_some(), "schedule field visible by default");
-        assert!(rt.presented("cron-check-cmd").is_some());
-        assert!(rt.presented("webhook-slug").is_none());
-
-        // Switch to Webhook trigger and submit.
-        let p = at(&rt, "trigger-webhook");
-        tap(&mut rt, p);
-        // Let the replaced trigger fields finish their exit fade before asserting absence.
-        for _ in 0..20 {
-            rt.frame(0.016);
+    fn guided_automation_starts_a_fresh_chat_without_creating_a_job() {
+        for mut rt in [phone_on(connected), desktop(connected)] {
+            rt.update(|s, _| s.open_cron());
+            let list = rt.state.h.last_id();
+            answer(&mut rt, list, json!({"jobs": []}));
+            let new = at(&rt, "cron-head-new");
+            tap(&mut rt, new);
+            assert!(rt.presented("automation-idea").is_some());
+            assert!(rt.presented("cron-schedule").is_none());
+            let from = rt.state.h.sent.len();
+            rt.update(|s, _| {
+                s.workspace.idea = rune::TextEdit::new("Notify me about backup failures");
+                s.composer = rune::TextEdit::new("unrelated draft");
+            });
+            settle(&mut rt);
+            let start = at(&rt, "automation-chat");
+            tap(&mut rt, start);
+            let sent = calls(&rt, from);
+            assert_eq!(sent[0].1, "session.create");
+            answer(&mut rt, sent[0].0, json!({"session":{"id":"setup","title":"New chat"}}));
+            let sent = calls(&rt, from);
+            assert!(!sent.iter().any(|c| c.1 == "cron.create"));
+            let turn = sent.iter().find(|c| c.1 == "turn.submit").unwrap();
+            assert_eq!(turn.2["session_id"], "setup");
+            let message = turn.2["text"].as_str().unwrap();
+            assert!(message.contains("Notify me about backup failures"));
+            assert!(message.contains("wait for my confirmation"));
+            assert!(!message.contains("unrelated draft"));
+            assert!(!rt.state.workspace.planning);
         }
-        assert!(rt.presented("cron-schedule").is_none(), "schedule hidden on webhook");
-        assert!(rt.presented("webhook-slug").is_some(), "webhook slug shown");
-        assert!(rt.presented("webhook-filter").is_some(), "webhook filter shown");
-
-        rt.update(|s, _| {
-            s.cron_form.name = rune::TextEdit::new("GitHub PR");
-            s.cron_form.webhook_slug = rune::TextEdit::new("github-pr");
-            s.cron_form.webhook_filter = rune::TextEdit::new("action=opened");
-            s.cron_form.prompt = rune::TextEdit::new("Summarize the PR");
-            s.cron_form.cooldown = rune::TextEdit::new("60");
-        });
-        settle(&mut rt);
-        let from = rt.state.h.sent.len();
-        let p = at(&rt, "cron-create");
-        tap(&mut rt, p);
-        let sent = calls(&rt, from);
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].1, "cron.create");
-        assert_eq!(
-            sent[0].2,
-            json!({
-                "name": "GitHub PR",
-                "trigger_type": "webhook",
-                "trigger_config": {"slug": "github-pr", "filter": "action=opened"},
-                "schedule": "",
-                "prompt": "Summarize the PR",
-                "check_cmd": "",
-                "script_only": false,
-                "cooldown_seconds": 60,
-                "deliver_push": true
-            })
-        );
-        // Simulate success reply to clear the form.
-        answer(&mut rt, sent[0].0, json!({"id": "new-1"}));
-        assert!(!rt.state.cron_form.open);
-
-        // Switch to URL watch trigger and verify fields + payload.
-        rt.update(|s, _| s.cron_form.open = true);
-        settle(&mut rt);
-        let p = at(&rt, "trigger-http_watch");
-        tap(&mut rt, p);
-        assert!(rt.presented("http-url").is_some());
-        assert!(rt.presented("http-interval").is_some());
-        assert!(rt.presented("http-mode").is_some());
-        rt.update(|s, _| {
-            s.cron_form.name = rune::TextEdit::new("Blog feed");
-            s.cron_form.http_url = rune::TextEdit::new("https://example.com/feed.xml");
-            s.cron_form.http_mode = 1; // rss
-            s.cron_form.prompt = rune::TextEdit::new("Digest new posts");
-            s.cron_form.cooldown = rune::TextEdit::new("300");
-            s.cron_form.notify_phone = false;
-        });
-        settle(&mut rt);
-        let from2 = rt.state.h.sent.len();
-        let p = at(&rt, "cron-create");
-        tap(&mut rt, p);
-        let sent2 = calls(&rt, from2);
-        assert_eq!(sent2.len(), 1);
-        assert_eq!(sent2[0].1, "cron.create");
-        assert_eq!(
-            sent2[0].2,
-            json!({
-                "name": "Blog feed",
-                "trigger_type": "http_watch",
-                "trigger_config": {"url": "https://example.com/feed.xml", "interval_seconds": 900, "mode": "rss"},
-                "schedule": "",
-                "prompt": "Digest new posts",
-                "check_cmd": "",
-                "script_only": false,
-                "cooldown_seconds": 300,
-                "deliver_push": false
-            })
-        );
-    }
-
-    #[test]
-    fn automation_form_validates_email_and_normalizes_file_extensions() {
-        let mut f = crate::CronForm::default();
-        f.prompt = rune::TextEdit::new("Check");
-
-        // Email requires host, username, and password.
-        f.trigger = crate::TriggerKind::Email;
-        assert!(!f.is_ready());
-        f.email_host = rune::TextEdit::new("imap.gmail.com");
-        assert!(!f.is_ready());
-        f.email_username = rune::TextEdit::new("me@example.com");
-        assert!(!f.is_ready());
-        f.email_password = rune::TextEdit::new("app-pw");
-        assert!(f.is_ready());
-
-        // File watch trims and ensures leading dot on extensions.
-        f.trigger = crate::TriggerKind::FileWatch;
-        f.file_path = rune::TextEdit::new("/home/admin/Downloads");
-        f.file_extensions = rune::TextEdit::new(".pdf, csv , txt");
-        assert!(f.is_ready());
-        let req = f.to_request();
-        assert_eq!(req.trigger_type, "file_watch");
-        assert_eq!(
-            req.trigger_config,
-            json!({"path": "/home/admin/Downloads", "extensions": [".pdf", ".csv", ".txt"], "recursive": false})
-        );
     }
 }

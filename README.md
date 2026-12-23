@@ -15,19 +15,23 @@ Fast, lightweight, crash-durable personal AI agent built on **Pi Durable** (`@ea
 - `app/` — Native GPU desktop & Android client built on Rune, speaking Gyr's clean v1 JSON-RPC WebSocket + HTTP protocol (`app.gyr`, installs cleanly alongside Talaria with its own `%APPDATA%\gyr` / `~/.config/gyr` settings)
 - `docs/protocol.md` — Clean v1 WebSocket + HTTP protocol shared between `server/` and `app/`
 
-## Project goals
+## Creating automations
 
-Update the server and client together. In **Projects**, choose **+ Goal** on an existing project. Enter an objective, optionally define success criteria and prerequisites, and choose how often Gyr should ask before continuing.
+Open **Automations → Plan automation**, describe what you want and choose **Continue in chat**. Gyr starts a new conversation to clarify the trigger, task and delivery. It asks you to review the setup before saving it. Return to **Automations** to see the job, pause it or inspect its runs.
 
-- **Manual** waits for Resume before each step.
-- **Assisted** plans immediately and sends each subsequent step to **Needs attention** for approval.
-- **Autonomous** continues until verification succeeds or a limit, interruption or decision stops it.
+You can also ask directly in any chat, for example, “Every Monday at 9 AM server time, send me a push notification to review my weekly plan.”
 
-Planning and verification use read-only tools. Work steps can write files and run shell commands under the existing trust controls. Goal instructions specify the project directory, which is shared by parallel goals. It is not a filesystem sandbox. Use **Memory & limits** to edit shared notes, set the UTC daily token budget and allow up to four independent goals at once. Linked chats also receive the notes.
+## Project planning with Wayfinder
 
-Each step starts a new archived session with a compact checkpoint. Review the last session from the goal card. The default limits are 150,000 reported tokens across a goal's lifetime and 500,000 per project per UTC day. Usage includes cache reads and writes. In-flight requests can overshoot these limits. After 20 steps, three repeated results, a ten-minute step timeout or an interrupted restart, review the goal before resuming. Paused, waiting and blocked goals make no model requests.
+Update the server and client together. In **Projects**, open a project, choose **Wayfinder**, describe a rough idea and select **Start Wayfinder**. For example, “Help us decide how to export monthly reports.”
 
-For recurring work, enter a five-field cron expression such as `0 9 * * 1` for Mondays at 09:00 server time. Event goals can listen for `job.succeeded`, `job.failed`, `session.completed` or `server.started`. Events are server-wide and only wake waiting goals. Triggers during a run do not queue duplicate runs. A prerequisite unlocks dependent goals after its first verified run. Suggested follow-ups require explicit approval.
+1. Open **Review** under **Needs attention** and answer the question about the outcome you want. Wayfinder can ask follow-up questions before charting a map.
+2. Review the destination, open decisions, prerequisites, unresolved areas and scope exclusions. Choose **Continue Wayfinder** to take the first ready question. Each session can resolve one decision. Research and local investigations can finish independently. Preference and prototype discussions require your input.
+3. When all decisions and uncertainties are settled, open **Plan ready** with **Review** to read the handoff. Implementation is a separate step.
+
+This adapts [Matt Pocock’s Wayfinder](https://github.com/mattpocock/skills/blob/main/skills/engineering/wayfinder/SKILL.md) to Gyr’s local project board. Sessions can read files and search the web. They create no GitHub issues or branches. Prototypes are discussed as text sketches. No separate skill installation is needed.
+
+**Memory & limits** controls shared notes, the daily project budget (500,000 tokens by default, resets at midnight UTC) and concurrency across maps. Each map starts with 150,000 tokens. Paused and blocked maps consume no tokens. Previously saved execution goals retain their schedules, permissions and review controls.
 
 ## Quick Start
 

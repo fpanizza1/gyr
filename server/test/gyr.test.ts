@@ -340,14 +340,14 @@ describe("Gyr core unit & integration tests", () => {
           ws!.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
         });
 
-      const { project } = await call<{ project: { id: string } }>("project.create", { name: "Goal RPC" });
+      const { project } = await call<{ project: { id: string } }>("project.create", { name: "Goal RPC", status: "paused" });
       const params = { project_id: project.id };
-      await call("goal.command", { ...params, action: "create", objective: "Check files", mode: "manual" });
+      await call("goal.command", { ...params, action: "wayfinder", idea: "Check files" });
       const { projects } = await call<{ projects: Array<{board: { goals: Array<{status:string;id:string}> }}> }>("project.list");
-      const manual = projects[0].board.goals[0];
-      assert.equal(manual.status, "paused");
+      const map = projects[0].board.goals[0];
+      assert.equal(map.status, "queued");
       assert.ok(events.some(e => e.type === "projects.changed"));
-      await call("goal.command", { ...params, action: "cancel", goal_id: manual.id });
+      await call("goal.command", { ...params, action: "cancel", goal_id: map.id });
       await call("project.delete", params);
       assert.equal(runtime.goals.board(project.id).goals.length, 0);
 

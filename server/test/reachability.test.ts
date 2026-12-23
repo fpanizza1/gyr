@@ -295,3 +295,51 @@ describe("Reachability: steer, queued follow-ups, and /btw side questions", () =
     }
   });
 });
+
+it("ordinary chat can create an automation through schedule_manage", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gyr-chat-automation-"));
+  const config = loadConfig({ dataDir: dir, workspaceDir: join(dir, "ws") });
+  config.defaultModel = { provider: "faux", modelId: "main" };
+  const faux = fauxProvider({ provider: "faux", models: [{ id: "main" }] });
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const runtime = await GyrRuntime.open({ config, models });
+  t.after(async () => {
+    await runtime.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  let result = "";
+  faux.setResponses([
+    fauxAssistantMessage([
+      fauxToolCall("schedule_manage", {
+        action: "create",
+        name: "Weekly review",
+        trigger_type: "schedule",
+        schedule: "0 9 * * 1",
+        prompt: "Review your weekly plan",
+        deliver_push: true,
+        enabled: false,
+      }),
+    ], { stopReason: "toolUse" }),
+    (ctx) => {
+      result = JSON.stringify(ctx.messages);
+      return fauxAssistantMessage("Saved the paused reminder.");
+    },
+  ]);
+  const session = await runtime.createSession({ title: "Monday planning" });
+  let done = false;
+  runtime.onEvent((e) => {
+    if (e.type === "turn.done" && e.session_id === session.id) done = true;
+  });
+  await runtime.submitTurn({
+    sessionId: session.id,
+    text: "Create a paused weekly review push reminder for Mondays at 9 AM server time.",
+  });
+  await waitFor(() => done);
+  assert.match(result, /Created automation/);
+  const jobs = runtime.cron.list();
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].schedule, "0 9 * * 1");
+  assert.equal(jobs[0].enabled, false);
+  assert.equal(jobs[0].deliver_push, true);
+});

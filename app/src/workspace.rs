@@ -6,6 +6,8 @@ pub(super) struct View {
     pub job: Option<String>,
     pub filter: usize,
     pub creating: bool,
+    pub planning: bool,
+    pub idea: TextEdit,
     name: TextEdit,
 }
 
@@ -16,6 +18,8 @@ impl Default for View {
             job: None,
             filter: 0,
             creating: false,
+            planning: false,
+            idea: TextEdit::new(""),
             name: TextEdit::new(""),
         }
     }
@@ -166,7 +170,7 @@ fn toolbar(k: &Kit, summary: String, projects: bool) -> El {
             Button::new(if projects {
                 "New project"
             } else {
-                "New automation"
+                "Plan automation"
             })
             .variant(ButtonVariant::Contrast)
             .control_size(ControlSize::Small)
@@ -177,8 +181,8 @@ fn toolbar(k: &Kit, summary: String, projects: bool) -> El {
                     name.focused = true;
                     s.workspace.name = name;
                 } else {
-                    s.cron_form.open = true;
-                    s.cron_form.name.focused = true;
+                    s.workspace.planning = true;
+                    s.workspace.idea.focused = true;
                 }
             })
             .build(k)
@@ -389,13 +393,13 @@ pub(super) fn matches_job(job: &hermes::CronJob, filter: usize) -> bool {
     filter == 0 || job_status(job) == filter
 }
 pub(super) fn automation_head(s: &State, k: &Kit) -> El {
-    if s.cron_form.open {
+    if s.workspace.planning {
         return row().w_full().child(
             Button::new("Back to automations")
                 .variant(ButtonVariant::Ghost)
                 .on_press(|s: &mut State| {
-                    s.cron_form.open = false;
-                    s.cron_form.name.focused = false;
+                    s.workspace.planning = false;
+                    s.workspace.idea.focused = false;
                 })
                 .build(k),
         );
@@ -468,4 +472,59 @@ pub(super) fn job_title(job: &hermes::CronJob, k: &Kit) -> El {
             k,
             ["", "Active", "Paused", "Failed"][job_status(job)],
         ))
+}
+
+pub(super) fn automation_setup(s: &State, k: &Kit) -> El {
+    let idea = &s.workspace.idea;
+    let mut body = col().w_full().gap(12.)
+        .child(text("What would you like to automate?").font(k.ty.body_medium).color(k.c.text_base).wrap_anywhere())
+        .child(text("Describe the task in your own words. In a new chat, Gyr will ask about missing details and show you the plan for review.").font(k.ty.small).color(k.c.text_muted).wrap_anywhere())
+        .child(TextArea::new(idea).auto_grow(3, 8).return_inserts_newline(true).width(None)
+            .on_edit(|s: &mut State| &mut s.workspace.idea).build(k).key("automation-idea"));
+    if idea.text.is_empty() {
+        for example in [
+            "Summarize my calendar on weekdays",
+            "Notify me when a backup fails",
+        ] {
+            body = body.child(
+                Button::new(example)
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State| {
+                        s.workspace.idea = TextEdit::new(example);
+                        s.workspace.idea.focused = true;
+                    })
+                    .build(k),
+            );
+        }
+    }
+    let mut start = Button::new("Continue in chat").variant(ButtonVariant::Contrast);
+    if s.h.conn != Conn::Connected {
+        body = body.child(
+            text("Reconnect to start a chat.")
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    } else if s
+        .h
+        .chats
+        .get(hermes::DRAFT)
+        .is_some_and(|c| !c.items.is_empty())
+    {
+        body = body.child(
+            text("Finish sending your pending chat first.")
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    } else if !idea.text.trim().is_empty() {
+        start = start.on_press(|s: &mut State| {
+            let message = format!("Help me plan an automation.\n\n{}\n\nAsk one question at a time about missing details. Show me the trigger, task and delivery, and wait for my confirmation before creating it.", s.workspace.idea.text.trim());
+            s.workspace.idea = TextEdit::new("");
+            s.workspace.planning = false;
+            s.workspace.filter = 0;
+            s.open(None);
+            s.h.send(message);
+        });
+    }
+    body.child(start.build(k).key("automation-chat"))
 }

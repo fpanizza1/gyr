@@ -1,4 +1,10 @@
-﻿import { randomUUID } from "node:crypto";
+﻿import {
+  applyWayfinder,
+  newMap,
+  wayfinderPrompt,
+  type Wayfinder,
+} from "./wayfinder.js";
+import { randomUUID } from "node:crypto";
 import { Cron } from "croner";
 import type { ProjectStore } from "./store.js";
 import type { ProjectRecord } from "../types.js";
@@ -14,6 +20,7 @@ type State =
   | "cancelled";
 type Phase = "plan" | "work" | "verify";
 export interface Goal {
+  map?: Wayfinder;
   id: string;
   objective: string;
   criteria: string;
@@ -80,7 +87,7 @@ function next(trigger: string) {
   if (!time) throw Error("No future occurrence");
   return time;
 }
-function create(input: Input, proposed = false): Goal {
+export function create(input: Input, proposed = false): Goal {
   const objective = clean(input.objective);
   if (!objective) throw Error("Objective required");
   const mode = input.mode ?? "autonomous";
@@ -206,16 +213,16 @@ export class GoalRunner {
       b.parallel = integer(input.parallel, b.parallel, 4);
       if (typeof input.memory === "string")
         b.memory = clean(input.memory, 8000);
-    } else if (action === "create") {
-      const g = create(input);
-      if (
-        g.dependencies.some(
-          (d) => !b.goals.some((x) => x.id === d && x.status !== "cancelled"),
-        )
-      )
-        throw Error("Invalid prerequisite");
+    } else if (action === "wayfinder") {
+      const idea = clean(input.idea, 2001);
+      if (!idea || idea.length > 2000)
+        throw Error("Describe your idea in 1 to 2000 characters");
+      const g = create({ objective: idea, mode: "assisted" });
+      g.map = newMap();
       b.goals.push(g);
-      record(b, g, "Created · " + g.objective);
+      record(b, g, "Wayfinder · " + g.objective);
+    } else if (action === "create") {
+      throw Error("Use Wayfinder to plan a project");
     } else {
       const g = b.goals.find((x) => x.id === input.goal_id);
       if (!g) throw Error("Unknown goal");
@@ -236,7 +243,12 @@ export class GoalRunner {
         g.budget = integer(input.budget, g.budget);
         if (g.used >= g.budget)
           throw Error("Raise the goal budget to continue");
-        g.decision = clean(input.answer) || g.decision;
+        if (g.map?.question) {
+          const answer = clean(input.answer);
+          if (!answer) throw Error("Answer the Wayfinder question first");
+          g.map.dialogue.push({ question: g.map.question, answer });
+          g.map.question = "";
+        } else if (!g.map) g.decision = clean(input.answer) || g.decision;
         g.turns = 0;
         g.stalls = 0;
         g.note = "";
@@ -333,7 +345,9 @@ export class GoalRunner {
     try {
       reply = await this.run({
         project: p,
-        prompt: prompt(p, initial, goal),
+        prompt: goal.map
+          ? wayfinderPrompt(p, initial, goal)
+          : prompt(p, initial, goal),
         phase: goal.phase,
         cheap: goal.phase === "work" && goal.model === "simple",
         signal: c.signal,
@@ -374,6 +388,12 @@ export class GoalRunner {
         const r = JSON.parse(
           reply.trim().replace(/^```(?:json)?\s*|\s*```$/gi, ""),
         );
+        if (g.map) {
+          applyWayfinder(g, r);
+          record(b, g, "Wayfinder · " + g.note, charged);
+          this.notify(p, g);
+          return;
+        }
         if (!["done", "continue", "blocked"].includes(r.status))
           throw Error("Missing step status");
         const checkpoint = clean(r.checkpoint, 4000),

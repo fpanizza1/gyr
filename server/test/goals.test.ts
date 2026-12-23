@@ -14,7 +14,21 @@ import {
 import { GyrRuntime } from "../src/harness/runtime.js";
 import { loadConfig } from "../src/config.js";
 import { ProjectStore } from "../src/projects/store.js";
-import { GoalRunner } from "../src/projects/goals.js";
+import { create, GoalRunner } from "../src/projects/goals.js";
+
+// Simulate records persisted before manual creation was retired.
+function seed(
+  db: ProjectStore,
+  runner: GoalRunner,
+  id: string,
+  input: Record<string, unknown>,
+) {
+  const board = runner.board(id);
+  board.goals.push(create(input));
+  db.writeBoard(id, board);
+  runner.tick();
+  return runner.board(id).goals;
+}
 
 async function until(check: () => boolean) {
   for (let n = 0; n < 200; n++) {
@@ -64,7 +78,7 @@ test("real harness plans, works, verifies, records tokens and gates proposals", 
     rmSync(dir, { recursive: true, force: true });
   });
   const p = rt.projects.create({ name: "Reports" });
-  rt.goals.command(p.id, { action: "create", objective: "Write report" });
+  seed(rt.projects, rt.goals, p.id, { objective: "Write report" });
   const board = () => rt.goals.board(p.id);
   await until(() => ["completed", "blocked"].includes(board().goals[0].status));
   const b = board();
@@ -118,7 +132,9 @@ test("parallel slots, cancellation, triggers, manual, assisted and restart", asy
     rmSync(dir, { recursive: true, force: true });
   });
   const cmd = (action: string, data = {}) =>
-    runner.command(id, { action, ...data }).goals;
+    action === "create"
+      ? seed(db, runner, id, data)
+      : runner.command(id, { action, ...data }).goals;
   const goals = () => runner.board(id).goals;
   cmd("settings", { parallel: 2 });
   const a = cmd("create", { objective: "First" })[0];
@@ -180,7 +196,9 @@ test("priority, decision context, loop guard, daily limits and disk recovery", a
     rmSync(dir, { recursive: true, force: true });
   });
   const cmd = (action: string, data = {}) =>
-    runner.command(id, { action, ...data }).goals;
+    action === "create"
+      ? seed(db, runner, id, data)
+      : runner.command(id, { action, ...data }).goals;
   const goals = () => runner.board(id).goals;
   cmd("settings", { memory: "project rules", daily: 100 });
   cmd("create", { objective: "Later", priority: 1 });
@@ -206,10 +224,13 @@ test("priority, decision context, loop guard, daily limits and disk recovery", a
   assert.equal(db.readBoard(id)?.goals[1].decision, "Reports");
 });
 
-test("work saves an artifact and read-only verification reads it in a fresh session", async t => {
+test("work saves an artifact and read-only verification reads it in a fresh session", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "gyr-artifact-"));
   const config = loadConfig({ dataDir: dir, workspaceDir: join(dir, "ws") });
-  config.defaultModel = config.cheapModel = { provider: "faux", modelId: "main" };
+  config.defaultModel = config.cheapModel = {
+    provider: "faux",
+    modelId: "main",
+  };
   const faux = fauxProvider({ provider: "faux", models: [{ id: "main" }] });
   const models = createModels();
   models.setProvider(faux.provider);
@@ -222,22 +243,136 @@ test("work saves an artifact and read-only verification reads it in a fresh sess
   const path = join(project.folder, "report.txt");
   let verification = "";
   faux.setResponses([
-    fauxAssistantMessage(JSON.stringify({ status: "continue", checkpoint: "Write report.txt" })),
-    fauxAssistantMessage([fauxToolCall("write", { path, content: "proof-of-work-42" })], { stopReason: "toolUse" }),
-    fauxAssistantMessage(JSON.stringify({ status: "done", evidence: "Saved report.txt" })),
-    fauxAssistantMessage([fauxToolCall("read", { path })], { stopReason: "toolUse" }),
-    ctx => {
+    fauxAssistantMessage(
+      JSON.stringify({ status: "continue", checkpoint: "Write report.txt" }),
+    ),
+    fauxAssistantMessage(
+      [fauxToolCall("write", { path, content: "proof-of-work-42" })],
+      { stopReason: "toolUse" },
+    ),
+    fauxAssistantMessage(
+      JSON.stringify({ status: "done", evidence: "Saved report.txt" }),
+    ),
+    fauxAssistantMessage([fauxToolCall("read", { path })], {
+      stopReason: "toolUse",
+    }),
+    (ctx) => {
       verification = JSON.stringify(ctx.messages);
-      return fauxAssistantMessage(JSON.stringify({ status: "done", evidence: "Verified contents" }));
+      return fauxAssistantMessage(
+        JSON.stringify({ status: "done", evidence: "Verified contents" }),
+      );
     },
   ]);
-  const notifications:string[]=[];
-  t.mock.method(rt.push,"pushAll",async payload=>{notifications.push(payload.title);return {ok:true,detail:"sent"}});
-  rt.goals.command(project.id, { action: "create", objective: "Save report.txt" });
+  const notifications: string[] = [];
+  t.mock.method(rt.push, "pushAll", async (payload) => {
+    notifications.push(payload.title);
+    return { ok: true, detail: "sent" };
+  });
+  seed(rt.projects, rt.goals, project.id, { objective: "Save report.txt" });
   const goal = () => rt.goals.board(project.id).goals[0];
-  await until(() => ["blocked","completed"].includes(goal().status));
-  assert.equal(goal().status, "completed",goal().note);
+  await until(() => ["blocked", "completed"].includes(goal().status));
+  assert.equal(goal().status, "completed", goal().note);
   assert.equal(readFileSync(path, "utf8"), "proof-of-work-42");
   assert.match(verification, /proof-of-work-42/);
   assert.deepEqual(notifications, ["Notes · completed"]);
+});
+
+test("Wayfinder charts, follows dependencies and waits for a human before handoff", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gyr-wayfinder-"));
+  const config = loadConfig({ dataDir: dir, workspaceDir: join(dir, "ws") });
+  config.defaultModel = { provider: "faux", modelId: "main" };
+  const faux = fauxProvider({ provider: "faux", models: [{ id: "main" }] });
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const rt = await GyrRuntime.open({ config, models });
+  t.after(async () => {
+    await rt.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const p = rt.projects.create({ name: "Reports" });
+  const prompts: string[] = [];
+  const tools: string[][] = [];
+  const resolved = {
+    status: "resolve",
+    tickets: [],
+    fog: [],
+    resolution: "Use CSV",
+  };
+  faux.setResponses(
+    [
+      { status: "ask", question: "What is the handoff?" },
+      {
+        status: "chart",
+        destination: "Export spec",
+        notes: "Local only",
+        fog: ["Format"],
+        excluded: ["Publishing"],
+        tickets: [
+          {
+            title: "Which format?",
+            kind: "grilling",
+            requires: ["Supported formats?"],
+          },
+          { title: "Supported formats?", kind: "research" },
+        ],
+      },
+      {
+        ...resolved,
+        resolution: "CSV supported",
+        tickets: [{ title: "Cycle", kind: "task", requires: ["Cycle"] }],
+      },
+      { ...resolved, resolution: "CSV supported" },
+      resolved,
+      { status: "ask", question: "Use CSV?" },
+      resolved,
+    ].map((r) => (ctx) => {
+      prompts.push(JSON.stringify(ctx.messages));
+      tools.push(getCurrentTools(ctx.messages).map((t) => t.name));
+      return fauxAssistantMessage(JSON.stringify(r));
+    }),
+  );
+  const goal = () => rt.goals.board(p.id).goals[0];
+  assert.throws(
+    () => rt.goals.command(p.id, { action: "create", objective: "Manual" }),
+    /Wayfinder/,
+  );
+  rt.goals.command(p.id, {
+    action: "wayfinder",
+    idea: "Export reports",
+    mode: "autonomous",
+  });
+  await until(() => goal().status === "blocked");
+  const resume = (answer = "") =>
+    rt.goals.command(p.id, { action: "resume", goal_id: goal().id, answer });
+  assert.throws(() => resume(), /Answer/);
+  resume("A specification");
+  await until(() => goal().status === "paused");
+  assert.match(prompts[1], /A specification/);
+  assert.equal(goal().map?.tickets.length, 2);
+  resume();
+  await until(() => goal().status === "blocked");
+  assert.match(goal().note, /circular/);
+  assert.equal(goal().map?.tickets[1].resolution, undefined);
+  resume();
+  await until(() => goal().status === "paused");
+  assert.equal(goal().map?.tickets[1].resolution, "CSV supported");
+  assert.equal(goal().map?.tickets[0].resolution, undefined);
+  resume();
+  await until(() => goal().status === "blocked");
+  assert.match(goal().note, /input first/);
+  resume();
+  await until(() => goal().map?.question === "Use CSV?");
+  resume("Yes please");
+  await until(() => goal().status === "completed");
+  assert.match(prompts.at(-1)!, /Yes please/);
+  assert.ok(
+    tools.every(
+      (names) =>
+        names.includes("read") &&
+        !names.some((n) => ["write", "edit", "bash", "delegate"].includes(n)),
+    ),
+  );
+  assert.equal(goal().map?.tickets[0].resolution, "Use CSV");
+  assert.deepEqual(goal().map?.excluded, ["Publishing"]);
+  assert.equal(goal().phase, "plan");
 });
