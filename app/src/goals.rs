@@ -56,7 +56,10 @@ fn btn(k: &Kit, label: &str, active: bool, click: impl Fn(&mut State) + 'static)
         .build(k)
 }
 fn caption(k: &Kit, t: impl Into<String>) -> El {
-    text(t.into()).font(k.ty.small).color(k.c.text_muted).wrap()
+    text(t.into())
+        .font(k.ty.small)
+        .color(k.c.text_muted)
+        .wrap_anywhere()
 }
 fn buttons() -> El {
     row().w_full().items_center().flex_wrap().gap(4.0)
@@ -156,41 +159,60 @@ fn item(s: &State, k: &Kit, p: &Project, g: &Value, inbox: bool) -> El {
     let tab = if inbox { "inbox" } else { "detail" };
     let expanded = f.tab == tab && f.selected == gid;
     let status = val(g, "status");
-    let heading = if inbox {
-        format!("{} · {}", p.name, status)
-    } else {
-        format!(
-            "{} · P{} · {} / {} tokens",
-            status, g["priority"], g["used"], g["budget"]
-        )
+    let label = match status {
+        "running" => "Running",
+        "blocked" => "Blocked",
+        "completed" => "Completed",
+        "queued" => "Queued",
+        "cancelled" => "Cancelled",
+        "proposed" => "Proposed",
+        "waiting" => "Waiting",
+        "paused" => "Paused",
+        other => other,
     };
     let mut box_ = col()
         .w_full()
-        .gap(5.0)
-        .px(10.0)
-        .py(8.0)
-        .border(1.0, k.c.border_muted)
-        .clip_rounded(8.0)
+        .gap(7.)
+        .padding(12.)
+        .radius(9.)
+        .fill(if inbox { k.c.layer_01 } else { k.c.layer_02 })
         .child(
             row()
                 .w_full()
                 .center_y()
-                .child(caption(k, heading).grow(1.0).shrink())
-                .child(btn(
-                    k,
-                    if expanded { "Close" } else { "Review" },
-                    false,
-                    move |s| open(s, &id, if expanded { "" } else { tab }, &gid),
-                ).key(format!("review-{tab}-{}", val(g, "id")))),
-        )
-        .child(
-            text(val(g, "objective").to_owned())
-                .font(k.ty.ui_medium)
-                .color(k.c.text_base)
-                .wrap(),
+                .gap(8.)
+                .child(workspace::status(k, label))
+                .child(el().grow(1.))
+                .child(
+                    btn(
+                        k,
+                        if expanded { "Close" } else { "Review" },
+                        false,
+                        move |s| open(s, &id, if expanded { "" } else { tab }, &gid),
+                    )
+                    .key(format!("review-{tab}-{}", val(g, "id"))),
+                ),
         );
-    if !val(g, "note").is_empty() {
-        box_ = box_.child(caption(k, val(g, "note")).selectable(true))
+    if inbox {
+        box_ = box_.child(caption(k, p.name.clone()));
+    }
+    box_ = box_.child(
+        text(val(g, "objective").to_owned())
+            .font(k.ty.ui_medium)
+            .color(k.c.text_base)
+            .wrap_anywhere(),
+    );
+    if !inbox {
+        box_ = box_.child(caption(
+            k,
+            format!(
+                "Priority {}  ·  {} / {} tokens",
+                g["priority"], g["used"], g["budget"]
+            ),
+        ));
+    }
+    if !val(g, "note").is_empty() && (expanded || inbox) {
+        box_ = box_.child(caption(k, val(g, "note")).selectable(true));
     }
     if expanded {
         box_ = box_.child(caption(
@@ -269,27 +291,44 @@ pub(super) fn panel(s: &State, k: &Kit, p: &Project) -> El {
     ] {
         let id = p.id.clone();
         let selected = tab == key;
-        nav = nav.child(btn(k, label, selected, move |s| {
-            open(s, &id, if selected { "" } else { key }, "")
-        }).key(format!("goals-{key}-{}",p.id)));
+        nav = nav.child(
+            btn(k, label, selected, move |s| {
+                open(s, &id, if selected { "" } else { key }, "")
+            })
+            .key(format!("goals-{key}-{}", p.id)),
+        );
     }
     let mut body = col()
         .w_full()
-        .gap(7.0)
+        .gap(10.)
         .child(caption(
             k,
-            format!(
-                "Goals ({})   ·   Today  {} / {} tokens",
-                goals.len(),
-                b["used"],
-                b["daily"]
-            ),
+            format!("Today  ·  {} / {} tokens", b["used"], b["daily"]),
         ))
         .child(nav);
     if tab == "new" {
         body = body
-            .child(field!(k, f, objective, "What should Gyr accomplish?"))
-            .child(field!(k, f, criteria, "Success criteria (optional)"));
+            .child(caption(k, "Objective"))
+            .child(
+                TextArea::new(&f.objective)
+                    .auto_grow(2, 6)
+                    .return_inserts_newline(true)
+                    .width(None)
+                    .on_edit(|s: &mut State| &mut s.goal_form.objective)
+                    .build(k)
+                    .key("goal-objective"),
+            )
+            .child(caption(k, "Success criteria (optional)"))
+            .child(
+                TextArea::new(&f.criteria)
+                    .auto_grow(2, 6)
+                    .return_inserts_newline(true)
+                    .width(None)
+                    .on_edit(|s: &mut State| &mut s.goal_form.criteria)
+                    .build(k)
+                    .key("goal-criteria"),
+            )
+            .child(caption(k, "Autonomy"));
         let mut modes = buttons();
         for mode in ["manual", "assisted", "autonomous"] {
             modes = modes.child(btn(k, mode, f.mode == mode, move |s| {
@@ -371,6 +410,9 @@ pub(super) fn panel(s: &State, k: &Kit, p: &Project) -> El {
                 .selectable(true),
             );
         }
+    }
+    if matches!(tab, "new" | "activity" | "settings") {
+        return body;
     }
     for g in goals.iter().rev() {
         body = body.child(item(s, k, p, g, false))

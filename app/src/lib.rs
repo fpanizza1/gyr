@@ -9,6 +9,7 @@ mod config;
 mod demo;
 mod files;
 mod goals;
+mod workspace;
 pub mod hermes;
 mod mascot;
 pub mod net;
@@ -79,6 +80,7 @@ pub(crate) struct State {
     collapsed_projects: HashSet<String>,
     managing_project: Option<String>,
     goal_form: goals::Form,
+    workspace: workspace::View,
     /// How many runs each scheduled task's card lists.
     runs_shown: HashMap<String, usize>,
     cron_history_job: Option<String>,
@@ -549,6 +551,8 @@ impl State {
         self.h.projects = Default::default();
         self.collapsed_projects.clear();
         self.managing_project = None;
+        self.workspace = Default::default();
+        self.goal_form = Default::default();
         self.h.hermes_update = HermesUpdate::None;
         self.hermes_update_hidden = None;
         self.page = Page::Chat;
@@ -991,6 +995,7 @@ impl State {
         }
         self.post_notices();
         if self.h.cron.added != self.cron_form.seen {
+            self.workspace.filter = 0;
             // A task was created: close and clear the form.
             self.cron_form = CronForm { seen: self.h.cron.added, ..Default::default() };
         }
@@ -3736,49 +3741,17 @@ fn full_webhook_url(cfg: &Config, job: &hermes::CronJob) -> String {
 fn cron_page(s: &State, k: &Kit) -> El {
     let c = &k.c;
     let cron = &s.h.cron;
-    let mut body = col().w_full().max_w(780.0).gap(12.0).px(24.0).py(20.0);
-
-    let mut head = row().w_full().center_y().gap(8.0).child(
-        text("Automations Gyr runs on a schedule, webhook, file change, URL/RSS update, command, email, or event.")
-            .font(k.ty.small)
-            .color(c.text_muted)
-            .grow(1.0)
-            .shrink()
-            .wrap()
-            .key("cron-head-desc"),
-    );
-    head = head.child(
-        Button::new("Refresh")
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .on_press(|s: &mut State| s.h.cron_refresh())
-            .build(k)
-            .key("cron-head-refresh"),
-    );
-    if !s.cron_form.open {
-        head = head.child(
-            Button::new("New automation")
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut State| {
-                    s.cron_form.open = true;
-                    s.cron_form.name.focused = true;
-                })
-                .build(k)
-                .key("cron-head-new"),
-        );
-    }
-    body = body.child(head.key("cron-head"));
+    let mut body = workspace::body(s).child(workspace::automation_head(s, k).key("cron-head"));
     if s.cron_form.open {
-        body = body.child(cron_form(s, k).key("cron-form"));
+        return workspace::scroll(body.child(cron_form(s,k).key("cron-form"))).key("cron-editor");
     }
     if let Some(e) = &cron.error {
-        body = body.child(text(e.clone()).font(k.ty.small).color(c.danger.fg).wrap().selectable(true).key("cron-error"));
+        body = body.child(text(e.clone()).font(k.ty.small).color(c.danger.fg).wrap_anywhere().selectable(true).key("cron-error"));
     }
     if !cron.loaded {
         body = body.child(row().w_full().center().py(40.0).child(rune_kit::Spinner::new().build(k)).key("cron-loading"));
     } else if cron.jobs.is_empty() && cron.error.is_none() {
-        body = body.child(col().w_full().items_center().pt(80.0).child(text("No automations yet").font(k.ty.body).color(c.text_muted)).key("cron-empty"));
+        body = body.child(workspace::empty(k,&CLOCK,"No automations yet","Create an automation to run a task on a schedule or event.").key("cron-empty"));
     }
     // Each task's runs (Hermes titles them "<task name> · <when>"), newest first.
     // Runs that never got a message (a task whose script found nothing to do) are left out.
@@ -3790,13 +3763,19 @@ fn cron_page(s: &State, k: &Kit) -> El {
         .filter(|r| is_cron(r) && !is_empty_chat(s, r))
         .collect();
     let mut claimed = HashSet::new();
+    let mut visible = 0;
     for job in &cron.jobs {
         let mine: Vec<&hermes::SessionRow> = runs.iter().copied().filter(|r| run_of(r, job)).collect();
         claimed.extend(mine.iter().map(|r| r.id.clone()));
+        if !workspace::matches_job(job, s.workspace.filter) { continue; }
+        visible += 1;
         body = body.child(cron_card(s, job, &mine, k).key(format!("job/{}", job.id)));
     }
     let other: Vec<&hermes::SessionRow> = runs.into_iter().filter(|r| !claimed.contains(&r.id)).collect();
-    if !other.is_empty() && cron.loaded {
+    if visible == 0 && !cron.jobs.is_empty() {
+        body = body.child(workspace::empty(k,&CLOCK,"No matching automations","Choose another status to see more."));
+    }
+    if !other.is_empty() && cron.loaded && s.workspace.filter == 0 {
         let mut c2 = card(k).gap(6.0).child(text("Other runs").font(k.ty.ui_medium).color(c.text_base));
         c2 = c2.child(run_list(s, "other", &other, false, k));
         body = body.child(c2.key("other-runs"));
@@ -3827,9 +3806,8 @@ fn run_list(s: &State, key: &str, runs: &[&hermes::SessionRow], strip_name: bool
         } else {
             t.to_owned()
         };
-        let label = if label.chars().count() > 40 { format!("{}…", label.chars().take(39).collect::<String>().trim_end()) } else { label };
         let id = r.id.clone();
-        let mut b = Button::new(label).variant(ButtonVariant::Neutral).control_size(ControlSize::Small).help("Open this run");
+        let mut b = Button::new(label.clone()).label_with(move |font,ink| text(label).font(font).color(ink).shrink().wrap_anywhere()).variant(ButtonVariant::Neutral).control_size(ControlSize::Small).help("Open this run");
         if s.h.chats.get(&r.id).is_some_and(|c| c.unread) {
             b = b.trailing(el().size(6.0, 6.0).radius(3.0).fill(k.c.info.icon));
         }
@@ -3851,67 +3829,45 @@ fn run_list(s: &State, key: &str, runs: &[&hermes::SessionRow], strip_name: bool
 fn cron_card(s: &State, job: &hermes::CronJob, runs: &[&hermes::SessionRow], k: &Kit) -> El {
     let c = &k.c;
     let busy = s.h.cron.busy.contains(&job.id);
-    let (badge, badge_fg) = if !job.enabled {
-        ("Paused", c.text_faint)
-    } else if !job.last_error.is_empty() || matches!(job.last_status.as_str(), "error" | "failed") {
-        ("Failing", c.danger.fg)
-    } else {
-        ("Active", c.success.fg)
-    };
-    let trig = trigger_label(&job.trigger_type);
-    let trig_pill = el()
-        .px(6.0)
-        .py(2.0)
-        .radius(4.0)
-        .fill(c.info.bg)
-        .border(1.0, c.info.border)
-        .child(text(trig).font(k.ty.small_medium).color(c.info.fg))
-        .key(format!("trigger-badge/{}", job.id));
-    let title = if job.name.trim().is_empty() { job.id.clone() } else { job.name.clone() };
-    let mut card = card(k).gap(6.0).child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .flex_wrap()
-            .child(text(title).font(k.ty.ui_medium).color(c.text_base).truncate().shrink())
-            .child(text(badge).font(k.ty.small_medium).color(badge_fg))
-            .child(trig_pill),
-    );
+    let expanded = s.workspace.job.as_ref() == Some(&job.id);
+    let mut card = workspace::surface(s,k).child(workspace::job_title(job,k));
     let mut when = Vec::new();
     let summary = if !job.trigger_summary.trim().is_empty() {
-        job.trigger_summary.clone()
+        &job.trigger_summary
     } else {
-        job.schedule.clone()
+        &job.schedule
     };
     if !summary.is_empty() {
-        when.push(summary);
+        when.push(workspace::schedule_label(summary).unwrap_or_else(|| summary.clone()));
     }
     if job.cooldown_seconds > 0 {
         when.push(format!("cooldown {}s", job.cooldown_seconds));
     }
     if job.enabled && !job.next_run.is_empty() {
-        when.push(format!("next {}", short_time(&job.next_run)));
+        when.push(format!("Next run {}", short_time(&job.next_run)));
     } else if !job.last_run.is_empty() {
-        when.push(format!("last {}", short_time(&job.last_run)));
+        when.push(format!("Last run {}", short_time(&job.last_run)));
     }
     if !when.is_empty() {
-        card = card.child(text(when.join("  ·  ")).font(k.ty.small).color(c.text_muted).wrap());
+        card = card.child(text(when.join("  ·  ")).font(k.ty.small).color(c.text_muted).wrap_anywhere());
     }
-    if !job.prompt.is_empty() {
-        card = card.child(text(job.prompt.clone()).font(k.ty.ui).color(c.text_base).wrap().max_lines(3));
+    if expanded && workspace::schedule_label(summary).is_some() {
+        card = card.child(text(summary.clone()).font(k.ty.mono).color(c.text_muted).wrap_anywhere().selectable(true));
+    }
+    if expanded && !job.prompt.is_empty() {
+        card = card.child(text(job.prompt.clone()).font(k.ty.ui).color(c.text_base).wrap_anywhere().selectable(true));
     }
     if !job.last_error.is_empty() {
-        card = card.child(text(job.last_error.clone()).font(k.ty.small).color(c.danger.fg).wrap().max_lines(3).selectable(true));
+        card = card.child(text(job.last_error.clone()).font(k.ty.small).color(c.danger.fg).wrap_anywhere().selectable(true));
     }
-    let (id1, id2, id3, id4, id_hist, id_hist2) = (job.id.clone(), job.id.clone(), job.id.clone(), job.id.clone(), job.id.clone(), job.id.clone());
+    let (id1, id2, id3, id4, id_hist, details) = (job.id.clone(), job.id.clone(), job.id.clone(), job.id.clone(), job.id.clone(), job.id.clone());
     let enabled = job.enabled;
     let delivers_here = job.deliver.split(',').any(|d| d.trim().eq_ignore_ascii_case(hermes::DELIVER_HERE));
     let confirming = s.confirm_delete.as_deref() == Some(job.id.as_str());
     let hist_label = if runs.is_empty() { "History".to_owned() } else { format!("History ({})", runs.len()) };
-    let mut actions = row().gap(6.0).pt(4.0).center_y().flex_wrap().child(
+    let mut actions = row().w_full().gap(4.0).center_y().flex_wrap().child(
         Button::new(hist_label)
-            .variant(ButtonVariant::Neutral)
+            .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .help("Open run history")
             .on_press(move |s: &mut State| {
@@ -3928,6 +3884,13 @@ fn cron_card(s: &State, job: &hermes::CronJob, runs: &[&hermes::SessionRow], k: 
             .on_press(move |s: &mut State| s.h.cron_run(&id1))
             .build(k),
     );
+    actions = actions.child(Button::new(if expanded { "Less" } else { "Details" })
+        .variant(ButtonVariant::Ghost).control_size(ControlSize::Small)
+        .on_press(move |s: &mut State| {
+            s.confirm_delete = None;
+            s.workspace.job = (!expanded).then(|| details.clone());
+        }).build(k).key(format!("job-details/{}",job.id)));
+    if busy { actions = actions.child(rune_kit::Spinner::new().build(k)); }
     if job.trigger_type == "webhook" && !job.webhook_url.is_empty() {
         let hook_url = full_webhook_url(&s.cfg, job);
         actions = actions.child(
@@ -3951,6 +3914,9 @@ fn cron_card(s: &State, job: &hermes::CronJob, runs: &[&hermes::SessionRow], k: 
                 .on_press(move |s: &mut State| s.h.cron_act(if enabled { "pause" } else { "resume" }, &id2))
                 .build(k),
         );
+    if !expanded { return card.child(actions); }
+    card = card.child(actions).child(workspace::divider(k));
+    let mut actions = row().w_full().center_y().flex_wrap().gap(6.0);
     if !delivers_here {
         actions = actions.child(
             Button::new("Deliver here")
@@ -3976,10 +3942,7 @@ fn cron_card(s: &State, job: &hermes::CronJob, runs: &[&hermes::SessionRow], k: 
                 })
                 .build(k),
         );
-    if busy {
-        actions = actions.child(rune_kit::Spinner::new().build(k));
-    }
-    let _ = id_hist2;
+
     card.child(actions)
 }
 
@@ -4027,10 +3990,7 @@ fn cron_history_page(s: &State, k: &Kit) -> Option<El> {
         CronHistoryDate::Last7Days => 2,
         CronHistoryDate::Last30Days => 3,
     };
-    let date_bar = SegmentedControl::new(&["All", "Today", "7 days", "30 days"], Some(date_idx))
-        .label("Date")
-        .width(None)
-        .on_pick(|s: &mut State, i, _| {
+    let date_bar = workspace::choices(k,&["All","Today","7 days","30 days"],date_idx,|s,i| {
             s.cron_history_date = match i {
                 1 => CronHistoryDate::Today,
                 2 => CronHistoryDate::Last7Days,
@@ -4038,7 +3998,6 @@ fn cron_history_page(s: &State, k: &Kit) -> Option<El> {
                 _ => CronHistoryDate::All,
             };
         })
-        .build(k)
         .key("cron-history-date");
 
     let mut list = col().w_full().gap(6.0);
@@ -4068,7 +4027,7 @@ fn cron_history_page(s: &State, k: &Kit) -> Option<El> {
             }
             let mut item = col().w_full().gap(2.0).child(head);
             if !preview.is_empty() {
-                item = item.child(text(preview.to_owned()).font(k.ty.small).color(c.text_muted).wrap().max_lines(2));
+                item = item.child(text(preview.to_owned()).font(k.ty.small).color(c.text_muted).wrap_anywhere());
             }
             list = list.child(
                 el()
@@ -4094,7 +4053,7 @@ fn cron_history_page(s: &State, k: &Kit) -> Option<El> {
         .shrink()
         .min_h(0.0)
         .gap(10.0)
-        .child(text(title).font(k.ty.body_medium).color(c.text_base).truncate())
+        .child(text(title).font(k.ty.body_medium).color(c.text_base).wrap_anywhere())
         .child(date_bar)
         .child(
             col()
@@ -4136,107 +4095,41 @@ fn detail_panel(key: &'static str, body: El, footer: El) -> El {
 fn projects_page(s: &State, k: &Kit) -> El {
     let c = &k.c;
     let pr = &s.h.projects;
-    let count = pr.list.len();
-    let mut body = col().w_full().gap(14.0).max_w(780.0)
-        .px(if s.narrow.get() { 12.0 } else { 24.0 }).py(20.0);
-
-    let head = row()
-        .w_full()
-        .items_center()
-        .gap(8.0)
-        .child(text(if count == 1 { "1 project".into() } else { format!("{count} projects") }).font(k.ty.small_medium).color(c.text_muted).grow(1.0).shrink().truncate())
-        .child(
-            Button::new(if pr.show_archived { "Hide archived" } else { "Show archived" })
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut State| {
-                    s.h.projects.show_archived = !s.h.projects.show_archived;
-                    s.h.projects_refresh();
-                })
-                .build(k),
-        )
-        .child(
-            Button::new("Refresh")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut State| s.h.projects_refresh())
-                .build(k),
-        );
-    body = body.child(head.key("projects-head"));
+    let mut body = workspace::body(s).child(workspace::project_head(s,k).key("projects-head"));
+    if s.workspace.creating { body = body.child(workspace::project_editor(s,k)); }
     if let Some(inbox) = goals::inbox(s,k) { body = body.child(inbox.key("goal-inbox")); }
-
     if let Some(ref e) = pr.error {
-        body = body.child(text(e.clone()).font(k.ty.small).color(c.danger.fg).wrap().selectable(true).key("projects-error"));
+        body = body.child(text(e.clone()).font(k.ty.small).color(c.danger.fg).wrap_anywhere().selectable(true).key("projects-error"));
     }
 
     if pr.loading && pr.list.is_empty() {
         body = body.child(row().w_full().center().py(40.0).child(rune_kit::Spinner::new().build(k)).key("projects-loading"));
-    } else if pr.list.is_empty() {
-        body = body.child(
-            col()
-                .w_full()
-                .items_center()
-                .pt(80.0)
-                .gap(8.0)
-                .child(text("No projects yet").font(k.ty.body).color(c.text_muted))
-                .child(
-                    text("Start a project from any conversation or create one from the server.")
-                        .font(k.ty.small)
-                        .color(c.text_faint),
-                )
-                .key("projects-empty"),
-        );
+    } else if pr.list.is_empty() && !s.workspace.creating {
+        body = body.child(workspace::empty(k,&FOLDER,"No projects yet","Create a project to bring goals and conversations together.").key("projects-empty"));
     } else {
         for p in &pr.list {
             let is_arch = p.archived;
             let pid_chat = p.id.clone();
             let managing = s.managing_project.as_ref() == Some(&p.id);
-            let pid = p.id.clone();
-            let status_label = if p.archived {
-                "archived".to_owned()
-            } else {
-                p.status.clone()
-            };
-
-            let mut card = col()
-                .w_full()
-                .gap(8.0)
-                .px(14.0)
-                .py(14.0)
-                .fill(c.layer_01)
-                .border(1.0, c.border_muted)
-                .clip_rounded(10.0);
-
-            let top = row()
-                .w_full()
-                .items_center()
-                .gap(8.0)
-                .child(rune::icon(&FOLDER, 17.0).color(c.icon_accent))
-                .child(text(p.name.clone()).font(k.ty.body_medium).color(c.text_base).grow(1.0).shrink().wrap())
-                .child(text(status_label).font(k.ty.small).color(c.text_muted))
-                .child(
-                    Button::new(if managing { "Done" } else { "Manage" })
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut State| {
-                            s.managing_project = (!managing).then(|| pid.clone());
-                        })
-                        .build(k)
-                        .key(format!("manage-project/{}", p.id)),
-                );
-            card = card.child(top);
+            let expanded = managing || s.workspace.project.as_ref() == Some(&p.id);
+            let mut card = workspace::surface(s,k).child(workspace::project_title(p, expanded, k));
             if !p.description.is_empty() {
-                card = card.child(text(p.description.clone()).font(k.ty.ui).color(c.text_muted).wrap().selectable(true));
+                card = card.child(text(p.description.clone()).font(k.ty.ui).color(c.text_muted).wrap_anywhere().selectable(true));
             }
+            if !expanded {
+                body = body.child(card.key(format!("project-{}",p.id)));
+                continue;
+            }
+            card = card.child(workspace::divider(k)).child(workspace::project_actions(p, managing, k));
             if managing && !p.folder.is_empty() {
-                card = card.child(text(p.folder.clone()).font(k.ty.small).color(c.text_faint).wrap().selectable(true));
+                card = card.child(text(p.folder.clone()).font(k.ty.small).color(c.text_faint).wrap_anywhere().selectable(true));
             }
-            if p.board.is_object() {
-                card = card.child(goals::panel(s,k,p));
+            if p.board.is_object() && !managing {
+                card = card.child(goals::panel(s,k,p)).child(workspace::divider(k));
             }
             let mut convs = col().w_full().gap(2.0).pt(4.0);
             convs = convs.child(row().w_full().center_y()
-                .child(text(format!("Conversations ({})", p.session_ids.len())).font(k.ty.small_medium).color(c.text_muted).grow(1.0))
+                .child(text(format!("Conversations ({})", p.session_ids.len())).font(k.ty.small_medium).color(c.text_muted).grow(1.0).shrink().wrap_anywhere())
                 .child(
                     Button::new("+ New chat")
                         .variant(ButtonVariant::Ghost)
@@ -4278,12 +4171,11 @@ fn projects_page(s: &State, k: &Kit) -> El {
                 let sid_rm = sid.clone();
                 let pid_rm = p.id.clone();
                 let title = s.h.row(sid).map(|r| r.display_title().to_owned()).unwrap_or_else(|| sid.clone());
-                let open = SidebarRow::new(title)
-                    .height(SHORT_ROW)
-                    .on_select(move |s: &mut State, _| s.open(Some(sid_open.clone())))
-                    .build(k);
+                let open = row().w_full().py(9.).px(6.).radius(6.).hover(c.layer_02)
+                    .child(text(title).font(k.ty.ui).color(c.text_base).grow(1.).shrink().wrap_anywhere())
+                    .on_press(move |s: &mut State| s.open(Some(sid_open.clone())));
                 let mut line = row().w_full().center_y().gap(6.0)
-                    .child(col().grow(1.0).min_w(0.0).child(open));
+                    .child(col().grow(1.0).shrink().min_w(0.0).child(open));
                 if managing {
                     line = line.child(
                         Button::new("Remove")
@@ -4397,24 +4289,16 @@ fn skills_page(s: &State, k: &Kit) -> El {
             .key("skills-filter"),
     );
     let off = sk.list.len() - on;
-    let status = SegmentedControl::new(&[format!("All {}", sk.list.len()), format!("On {on}"), format!("Off {off}")], Some(s.skill_status as usize))
-        .label("Show")
-        .on_pick(|s: &mut State, i, _| s.skill_status = [SkillStatus::All, SkillStatus::On, SkillStatus::Off][i.min(2)])
-        .build(k);
-    let group = SegmentedControl::new(&["Category", "Source", "None"], Some(s.skill_group as usize))
-        .label("Group by")
-        .on_pick(|s: &mut State, i, _| s.skill_group = [SkillGroup::Category, SkillGroup::Source, SkillGroup::None][i.min(2)])
-        .build(k);
-    body = body.child(
-        row()
-            .w_full()
-            .gap(12.0)
-            .flex_wrap()
-            .center_y()
-            .child(row().gap(6.0).center_y().child(text("Show").font(k.ty.small).color(c.text_faint)).child(status))
-            .child(row().gap(6.0).center_y().child(text("Group by").font(k.ty.small).color(c.text_faint)).child(group))
-            .key("skills-controls"),
-    );
+    let status = workspace::choices(k,&[&format!("All {}",sk.list.len()),&format!("On {on}"),&format!("Off {off}")],s.skill_status as usize,
+        |s,i| s.skill_status=[SkillStatus::All,SkillStatus::On,SkillStatus::Off][i.min(2)]);
+    let group = workspace::choices(k,&["Category","Source","None"],s.skill_group as usize,
+        |s,i| s.skill_group=[SkillGroup::Category,SkillGroup::Source,SkillGroup::None][i.min(2)]);
+    body = body.child(col().w_full().gap(6.)
+        .child(status)
+        .child(row().w_full().gap(6.).center_y()
+            .child(text("Group by").font(k.ty.small).color(c.text_faint))
+            .child(col().min_w(0.).grow(1.).shrink().child(group)))
+        .key("skills-controls"));
     if let Some(e) = &sk.error {
         body = body.child(text(e.clone()).font(k.ty.small).color(c.danger.fg).wrap().selectable(true).key("skills-error"));
     }
@@ -4478,7 +4362,7 @@ fn skills_page(s: &State, k: &Kit) -> El {
                             s.skill_collapsed.insert(t.clone());
                         }
                     }).build(k))
-                    .child(text(title.clone()).font(k.ty.ui_medium).color(c.text_base).shrink().truncate())
+                    .child(text(title.clone()).font(k.ty.ui_medium).color(c.text_base).shrink().wrap_anywhere())
                     .child(text(format!("{on} of {} on", skills.len())).font(k.ty.small).color(c.text_faint))
                     .key(format!("group/{title}")),
             );
@@ -4508,15 +4392,14 @@ fn skill_card(s: &State, x: &hermes::Skill, k: &Kit) -> El {
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(text(x.name.clone()).font(k.ty.ui_medium).color(if on { c.text_base } else { c.text_muted }).truncate().shrink().grow(1.0))
+        .child(text(x.name.clone()).font(k.ty.ui_medium).color(if on { c.text_base } else { c.text_muted }).wrap_anywhere().shrink().grow(1.0))
         .child(toggle);
     let mut card = col().w_full().h_full().gap(6.0).padding(12.0).radius(10.0).fill(if on { c.layer_01 } else { c.bg_deep }).border(1.0, c.border_base).child(top);
     card = card.child(
         text(if x.description.is_empty() { "No description".to_owned() } else { x.description.clone() })
             .font(k.ty.small)
             .color(if on { c.text_muted } else { c.text_faint })
-            .wrap()
-            .max_lines(3)
+            .wrap_anywhere()
             .grow(1.0),
     );
     // What it is, at a glance: its category (when grouped otherwise), where it came from, use.
@@ -4531,7 +4414,7 @@ fn skill_card(s: &State, x: &hermes::Skill, k: &Kit) -> El {
         meta.push(if x.usage == 1 { "Used once".to_owned() } else { format!("Used {} times", x.usage) });
     }
     if !meta.is_empty() {
-        card = card.child(text(meta.join("  ·  ")).font(k.ty.small).color(c.text_faint).truncate());
+        card = card.child(text(meta.join("  ·  ")).font(k.ty.small).color(c.text_faint).wrap_anywhere());
     }
     card
 }
@@ -4539,7 +4422,7 @@ fn skill_card(s: &State, x: &hermes::Skill, k: &Kit) -> El {
 fn cron_form(s: &State, k: &Kit) -> El {
     let c = &k.c;
     let f = &s.cron_form;
-    let label = |t: &str| text(t.to_owned()).font(k.ty.small_medium).color(c.text_muted);
+    let label = |t: &str| text(t.to_owned()).font(k.ty.small_medium).color(c.text_muted).wrap_anywhere();
     let ready = f.is_ready() && s.h.conn == Conn::Connected && !s.h.cron.adding;
 
     let mut triggers = row().w_full().gap(6.0).flex_wrap().key("cron-triggers");
@@ -4547,7 +4430,7 @@ fn cron_form(s: &State, k: &Kit) -> El {
         let active = f.trigger == kind;
         triggers = triggers.child(
             Button::new(kind.label())
-                .variant(if active { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
+                .variant(if active { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut State| s.cron_form.trigger = kind)
                 .build(k)
@@ -4555,9 +4438,9 @@ fn cron_form(s: &State, k: &Kit) -> El {
         );
     }
 
-    let mut form = card(k)
-        .gap(6.0)
-        .child(text("New automation").font(k.ty.ui_medium).color(c.text_base))
+    let mut form = workspace::surface(s,k)
+        .gap(9.0)
+        .child(text("New automation").font(k.ty.body_medium).color(c.text_base))
         .child(label("Trigger"))
         .child(triggers)
         .child(label("Name").pt(4.0))
@@ -4568,16 +4451,18 @@ fn cron_form(s: &State, k: &Kit) -> El {
                 .child(label("Schedule").pt(4.0))
                 .child(
                     TextInput::new(&f.schedule)
-                        .placeholder("0 9 * * *  ·  2027-01-25T09:00:00-03:00")
+                        .placeholder("0 9 * * *")
                         .width(None)
                         .on_edit(|s: &mut State| &mut s.cron_form.schedule)
                         .build(k)
                         .key("cron-schedule"),
                 )
+                .child(label("Enter a cron schedule or a one-time ISO date and time."))
                 .child(label("Pre-check command (optional)").pt(4.0))
+                .child(label("Only run when the command prints output."))
                 .child(
                     TextInput::new(&f.check_cmd)
-                        .placeholder("Only wake Gyr when this command prints output")
+                        .placeholder("Command")
                         .width(None)
                         .on_edit(|s: &mut State| &mut s.cron_form.check_cmd)
                         .build(k)
@@ -4603,10 +4488,7 @@ fn cron_form(s: &State, k: &Kit) -> El {
                         .key("webhook-filter"),
                 ),
         TriggerKind::HttpWatch => {
-            let mode = SegmentedControl::new(&["Auto", "RSS / Atom", "Page hash"], Some(f.http_mode))
-                .label("Mode")
-                .on_pick(|s: &mut State, i, _| s.cron_form.http_mode = i.min(2))
-                .build(k)
+            let mode = workspace::choices(k,&["Auto", "RSS / Atom", "Page hash"],f.http_mode,|s,i| s.cron_form.http_mode = i.min(2))
                 .key("http-mode");
             col().w_full().gap(6.0)
                 .child(label("URL").pt(4.0))
@@ -4650,10 +4532,7 @@ fn cron_form(s: &State, k: &Kit) -> El {
                         .key("file-extensions"),
                 ),
         TriggerKind::CommandWatch => {
-            let match_mode = SegmentedControl::new(&["Has output", "Non-zero exit", "Changed"], Some(f.cmd_match))
-                .label("Wake when")
-                .on_pick(|s: &mut State, i, _| s.cron_form.cmd_match = i.min(2))
-                .build(k)
+            let match_mode = workspace::choices(k,&["Has output", "Non-zero exit", "Changed"],f.cmd_match,|s,i| s.cron_form.cmd_match = i.min(2))
                 .key("cmd-match");
             col().w_full().gap(6.0)
                 .child(label("Command").pt(4.0))
@@ -4678,16 +4557,13 @@ fn cron_form(s: &State, k: &Kit) -> El {
                 .child(match_mode)
         }
         TriggerKind::Event => {
-            let event_pick = SegmentedControl::new(&["Server started", "Job failed", "Job succeeded", "Chat finished"], Some(f.event_kind))
-                .label("Event")
-                .on_pick(|s: &mut State, i, _| s.cron_form.event_kind = i.min(3))
-                .build(k)
+            let event_pick = workspace::choices(k,&["Server started", "Job failed", "Job succeeded", "Chat finished"],f.event_kind,|s,i| s.cron_form.event_kind = i.min(3))
                 .key("event-kind");
             col().w_full().gap(6.0).child(label("Event").pt(4.0)).child(event_pick)
         }
         TriggerKind::Email => col().w_full().gap(6.0)
                 .child(
-                    row()
+                    (if s.narrow.get() { col() } else { row() })
                         .w_full()
                         .gap(8.0)
                         .child(
@@ -4705,8 +4581,7 @@ fn cron_form(s: &State, k: &Kit) -> El {
                                 ),
                         )
                         .child(
-                            col()
-                                .w(96.0)
+                            (if s.narrow.get() { col().w_full() } else { col().w(96.0) })
                                 .gap(4.0)
                                 .child(label("Port"))
                                 .child(
@@ -4739,7 +4614,7 @@ fn cron_form(s: &State, k: &Kit) -> El {
                         .key("email-password"),
                 )
                 .child(
-                    row()
+                    (if s.narrow.get() { col() } else { row() })
                         .w_full()
                         .gap(8.0)
                         .child(
@@ -4757,8 +4632,7 @@ fn cron_form(s: &State, k: &Kit) -> El {
                                 ),
                         )
                         .child(
-                            col()
-                                .w(160.0)
+                            (if s.narrow.get() { col().w_full() } else { col().w(160.0) })
                                 .gap(4.0)
                                 .child(label("Check every (seconds)"))
                                 .child(
@@ -4796,7 +4670,7 @@ fn cron_form(s: &State, k: &Kit) -> El {
         .child(label("Prompt").pt(4.0))
         .child(
             TextArea::new(&f.prompt)
-                .placeholder("What Gyr should do each time")
+                .placeholder("Describe the task")
                 .auto_grow(3, 10)
                 .return_inserts_newline(true)
                 .width(None)
@@ -4807,7 +4681,7 @@ fn cron_form(s: &State, k: &Kit) -> El {
         .child(label("Cooldown (seconds, optional)").pt(4.0))
         .child(
             TextInput::new(&f.cooldown)
-                .placeholder("60 — prevents repeated runs")
+                .placeholder("60")
                 .width(None)
                 .on_edit(|s: &mut State| &mut s.cron_form.cooldown)
                 .build(k)
@@ -4831,7 +4705,7 @@ fn cron_form(s: &State, k: &Kit) -> El {
         );
 
     if let Some(e) = &s.h.cron.add_error {
-        form = form.child(text(e.clone()).font(k.ty.small).color(c.danger.fg).wrap().selectable(true).key("cron-form-error"));
+        form = form.child(text(e.clone()).font(k.ty.small).color(c.danger.fg).wrap_anywhere().selectable(true).key("cron-form-error"));
     }
     let create = Button::new(if s.h.cron.adding { "Creating…" } else { "Create" }).variant(ButtonVariant::Contrast).control_size(ControlSize::Small);
     let create = if ready {
@@ -5086,7 +4960,7 @@ fn models_page(s: &State, k: &Kit) -> El {
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(text(footer_text).font(k.ty.small).color(c.text_faint).grow(1.0).shrink().truncate());
+        .child(text(footer_text).font(k.ty.small).color(c.text_faint).grow(1.0).shrink().wrap_anywhere());
     if s.models_tab == ModelsTab::Models && s.cfg.has_hidden_models() {
         footer = footer.child(
             Button::new("Show all")
@@ -5230,7 +5104,7 @@ fn models_tab_content(s: &State, k: &Kit, total_models: usize, visible_models: u
             };
             let slug_toggle = p.slug.clone();
 
-            let mut heading = row()
+            let mut heading = row().flex_wrap().shrink()
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(8.0)
@@ -5239,11 +5113,11 @@ fn models_tab_content(s: &State, k: &Kit, total_models: usize, visible_models: u
                     text(pname.clone())
                         .font(k.ty.ui_medium)
                         .color(if prov_on { c.text_base } else { c.text_faint })
-                        .truncate()
+                        .wrap_anywhere()
                         .shrink(),
                 );
             if !p.slug.is_empty() && p.slug != pname {
-                heading = heading.child(text(p.slug.clone()).font(k.ty.mono).color(c.text_faint).truncate().shrink());
+                heading = heading.child(text(p.slug.clone()).font(k.ty.mono).color(c.text_faint).wrap_anywhere().shrink());
             }
             if !p.models.is_empty() {
                 heading = heading.child(
@@ -5290,7 +5164,7 @@ fn models_tab_content(s: &State, k: &Kit, total_models: usize, visible_models: u
                             text(model.clone())
                                 .font(k.ty.small)
                                 .color(if effective_on { c.text_base } else { c.text_faint })
-                                .truncate()
+                                .wrap_anywhere()
                                 .shrink()
                                 .grow(1.0),
                         )
@@ -5552,7 +5426,7 @@ fn providers_tab_content(s: &State, k: &Kit) -> El {
                 );
             }
 
-            let top = row()
+            let top = (if s.narrow.get() { col() } else { row() })
                 .w_full()
                 .gap(12.0)
                 .center_y()
@@ -5562,13 +5436,13 @@ fn providers_tab_content(s: &State, k: &Kit) -> El {
                         .min_w(0.0)
                         .gap(2.0)
                         .child(
-                            row()
+                            row().w_full().flex_wrap()
                                 .gap(8.0)
                                 .center_y()
-                                .child(text(pname.clone()).font(k.ty.ui_medium).color(c.text_base).truncate().shrink())
-                                .children((p.id != pname).then(|| text(p.id.clone()).font(k.ty.mono).color(c.text_faint).truncate().shrink())),
+                                .child(text(pname.clone()).font(k.ty.ui_medium).color(c.text_base).wrap_anywhere().shrink())
+                                .children((p.id != pname).then(|| text(p.id.clone()).font(k.ty.mono).color(c.text_faint).wrap_anywhere().shrink())),
                         )
-                        .child(text(meta).font(k.ty.small).color(c.text_faint).truncate()),
+                        .child(text(meta).font(k.ty.small).color(c.text_faint).wrap_anywhere()),
                 )
                 .child(actions);
 
@@ -5775,11 +5649,8 @@ fn connection_section(s: &State, k: &Kit) -> El {
         .child(hint("Where your Gyr server is running (default port 9130)."))
         .child(label("Sign in with").pt(8.0))
         .child(
-            SegmentedControl::new(&["Access key", "Username & password"], Some(usize::from(f.password_mode)))
-                .label("Sign in with")
-                .width(None)
-                .on_pick(|s: &mut State, i, _| s.form.password_mode = i == 1)
-                .build(k)
+            workspace::choices(k,&["Access key","Username & password"],usize::from(f.password_mode),
+                |s,i|s.form.password_mode=i==1)
                 .key("auth-mode"),
         );
     if f.password_mode {
@@ -6369,6 +6240,7 @@ fn new_state(net: Net, cfg: Config) -> State {
         collapsed_projects: HashSet::new(),
         managing_project: None,
         goal_form: goals::Form::default(),
+        workspace: Default::default(),
         runs_shown: HashMap::new(),
         cron_history_job: None,
         cron_history_date: CronHistoryDate::All,

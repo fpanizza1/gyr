@@ -12,6 +12,15 @@ use crate::net::Inbound;
 pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("demo", demo),
     ("projects", projects),
+    ("automation-list", |s| { cron(s); s.cron_form.open = false; }),
+    ("project-detail", |s| {
+        projects(s);
+        s.workspace.project = Some("home".into());
+        s.h.projects.list[0].board = json!({"daily":500000,"used":23700,"parallel":1,"goals":[
+            {"id":"done","status":"completed","objective":"Document the backup procedure","priority":5,"used":12700,"budget":150000},
+            {"id":"live","status":"running","objective":"Verify the nightly backup report and email notification settings","priority":8,"used":11000,"budget":150000}
+        ]});
+    }),
     ("welcome", connected),
     ("archive", archive),
     ("settings", settings),
@@ -2239,6 +2248,73 @@ mod tests {
     }
 
     #[test]
+    fn project_creation_and_job_details_are_reachable_on_mobile() {
+        let mut rt=phone_on(projects);
+        let new=at(&rt,"project-new");
+        tap(&mut rt,new);
+        assert!(rt.presented("project-name").is_some());
+
+        let mut rt=phone_on(cron);
+        rt.update(|s,_|s.cron_form.open=false);
+        settle(&mut rt);
+        assert!(text_shown(&rt,"Daily at 08:00"));
+        let details=at(&rt,"job-details/a1");
+        tap(&mut rt,details);
+        assert!(text_shown(&rt,"0 8 * * *"));
+        assert!(text_shown(&rt,"Summarise my calendar"));
+        let [x,y,w,h] = rt.elements().into_iter().find(|e| !e.exiting && e.text.as_deref()==Some("Failed")).unwrap().rect;
+        tap(&mut rt,(x+w/2.,y+h/2.));
+        assert_eq!(rt.state.workspace.filter,3);
+        assert!(text_shown(&rt,"Backup check"));
+        assert!(!text_shown(&rt,"Morning briefing"));
+        assert!(!text_shown(&rt,"Weekly digest"));
+    }
+
+    #[test]
+    fn workspace_text_fits_narrow_phones() {
+        fn check(rt: &Runtime<State>, width: f32) {
+            for e in rt.elements().into_iter().filter(|e| !e.exiting && e.text.is_some()) {
+                let [x, _, w, _] = e.rect;
+                assert!(x >= -0.5 && x+w <= width+0.5,
+                    "{:?} exceeds {width}pt at {:?}",e.text,e.rect);
+            }
+        }
+        for width in [320.,360.,393.] {
+            let net = crate::net::Net::start(|_| {});
+            let mut rt = Runtime::new(crate::new_state(net, Default::default()), crate::view, (width, 850.), Env::new(true, 2.75));
+            rt.set_touch_controls(true);
+            rt.set_safe_area([28.,0.,24.,0.]);
+            cron(&mut rt.state);
+            for &trigger in crate::TriggerKind::ALL {
+                rt.update(|s,_|s.cron_form.trigger=trigger);
+                settle(&mut rt);
+                check(&rt,width);
+            }
+            rt.update(|s,_|{
+                s.cron_form.open=false;
+                let job=&mut s.h.cron.jobs[0];
+                job.name="LongAutomationName".repeat(4);
+                job.trigger_summary="https://example.org/".to_owned()+&"path".repeat(18);
+                job.last_error="FileNotFound".repeat(6);
+                job.prompt="Review the weekly report. ".repeat(9);
+                s.workspace.job=Some(job.id.clone());
+            });
+            settle(&mut rt);
+            check(&rt,width);
+            assert!(rt.presented("job-title/a1").unwrap().0[3]>32.);
+            assert!(text_shown(&rt,"Failed"));
+            rt.update(|s,_|{
+                projects(s);
+                s.h.projects.list[0].name="LongProjectName".repeat(4);
+                s.workspace.project=Some("home".into());
+            });
+            settle(&mut rt);
+            check(&rt,width);
+            assert!(rt.presented("project-title/home").unwrap().0[3]>32.);
+        }
+    }
+
+    #[test]
     fn goals_open_on_phone_and_desktop() {
         fn scene(s: &mut State) {
             projects(s);
@@ -2252,6 +2328,8 @@ mod tests {
             assert!(rt.presented("goal-answer").is_some());
             let close = at(&rt, "review-inbox-test");
             tap(&mut rt, close);
+            let project = at(&rt, "open-project/home");
+            tap(&mut rt, project);
             let new = at(&rt, "goals-new-home");
             tap(&mut rt, new);
             assert!(rt.presented("goal-objective").is_some());
@@ -2261,6 +2339,8 @@ mod tests {
     #[test]
     fn project_management_expands_in_place_and_chat_opens_in_the_same_pane() {
         let mut rt = desktop(projects);
+        let project = at(&rt, "open-project/home");
+        tap(&mut rt, project);
         let manage = at(&rt, "manage-project/home");
         tap(&mut rt, manage);
         assert_eq!(rt.state.managing_project.as_deref(), Some("home"));
