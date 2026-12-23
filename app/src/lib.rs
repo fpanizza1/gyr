@@ -1563,28 +1563,14 @@ fn hermes_update_card(s: &State, k: &Kit) -> Option<El> {
     if !s.h.hermes_update.busy() {
         let page = r.page();
         let mut actions = row().gap(6.0);
-        if r.can_apply {
-            let label = if matches!(s.h.hermes_update, HermesUpdate::Failed(..)) { "Try again" } else { "Update" };
-            actions = actions.child(
-                Button::new(label)
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Small)
-                    .on_press(|s: &mut State| s.h.start_hermes_update())
-                    .build(k),
-            );
-        } else if !r.command.is_empty() {
-            let cmd = r.command.clone();
-            actions = actions.child(
-                Button::new("Copy command")
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut State, tx: &mut Tx| {
-                        tx.copy(cmd.clone());
-                        s.show_toast("Copied update command", false);
-                    })
-                    .build(k),
-            );
-        }
+        let label = if matches!(s.h.hermes_update, HermesUpdate::Failed(..)) { "Try again" } else { "Update" };
+        actions = actions.child(
+            Button::new(label)
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.h.start_hermes_update())
+                .build(k),
+        );
         actions = actions.child(
             Button::new("What's new")
                 .variant(ButtonVariant::Ghost)
@@ -2901,7 +2887,25 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
         .children(attachment_chips(s, k))
         // Inset so the text lines up with the model button's label below it.
         .child(col().w_full().pl(2.0).child(editor))
-        .child(bar);
+        .child(bar)
+        .children(if s.h.selected.is_none() {
+            s.h.current_model().map(|model| {
+                let pick = config::ChatDefaults {
+                    model,
+                    effort: s.h.current_effort().map(str::to_owned),
+                };
+                let saved = s.cfg.chat_defaults.as_ref() == Some(&pick);
+                Button::new(if saved { "Using saved defaults · Reset" } else { "Set as default for new chats" })
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State| {
+                        s.cfg.chat_defaults = (!saved).then(|| pick.clone());
+                        s.h.chat_defaults = s.cfg.chat_defaults.clone();
+                        s.save_config();
+                    })
+                    .build(k)
+            })
+        } else { None });
 
     col()
         .key("chat-pane")
@@ -3361,7 +3365,7 @@ fn effort_picker(s: &State, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
     // Pi's unset level is "off". For models that require reasoning, offer a reset
     // to provider defaults without suggesting that reasoning can be disabled.
     let can_disable = levels.iter().any(|level| level == "off");
-    let current = s.h.current().and_then(|c| c.effort.as_deref())
+    let current = s.h.current_effort()
         .filter(|level| levels.iter().any(|v| v == level))
         .unwrap_or(if can_disable { "off" } else { "default" });
     let options = (!can_disable).then_some(SelectOption::new("default", "Default")).into_iter()
@@ -5703,8 +5707,10 @@ fn icon_file() -> std::path::PathBuf {
 fn new_state(net: Net, cfg: Config) -> State {
     let mut composer = TextEdit::new("");
     composer.focused = true;
+    let mut h = Hermes::new(net);
+    h.chat_defaults = cfg.chat_defaults.clone();
     let mut s = State {
-        h: Hermes::new(net),
+        h,
         form: Form::from(&cfg),
         cfg,
         sidebar: PaneState::new(248.0).range(200.0, 520.0),

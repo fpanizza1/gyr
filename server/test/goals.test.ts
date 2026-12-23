@@ -348,6 +348,9 @@ test("Wayfinder charts, follows dependencies and waits for a human before handof
   resume("A specification");
   await until(() => goal().status === "paused");
   assert.match(prompts[1], /A specification/);
+  for (const prompt of prompts) {
+    assert.match(prompt, /Goals · read-only planning/);
+  }
   assert.equal(goal().map?.tickets.length, 2);
   resume();
   await until(() => goal().status === "blocked");

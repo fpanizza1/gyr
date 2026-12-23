@@ -13,7 +13,6 @@ export interface ServerUpdateRelease {
   channel?: string;
   branch?: string;
   can_apply: boolean;
-  command: string;
   message?: string;
 }
 
@@ -89,7 +88,7 @@ function canAutoApply(opts: ServerUpdateOptions | undefined, root: string): { ok
   const platform = opts?.platform ?? process.platform;
   const inService = opts?.inService ?? Boolean(process.env.INVOCATION_ID);
   if (platform !== "linux" || !inService) {
-    return { ok: false, reason: "Automatic updates need the Linux systemd service; run `gyr-update` on the server." };
+    return { ok: false, reason: "Automatic updates need the Linux systemd service." };
   }
   if (!existsSync(join(root, "scripts", "update-server.sh"))) {
     return { ok: false, reason: "Update script not found in this checkout." };
@@ -127,7 +126,7 @@ export async function checkServerUpdate(opts?: ServerUpdateOptions): Promise<Ser
 
   const target = await git(["rev-parse", "--short", targetFull], root);
   const subject = await git(["log", "-1", "--format=%s", targetFull], root).catch(() => "");
-  const dirty = (await git(["status", "--porcelain", "--untracked-files=no"], root)).length > 0;
+  const dirty = (await git(["status", "--porcelain", "--untracked-files=no", "--", "server", "scripts"], root)).length > 0;
   const currentBranch = await git(["symbolic-ref", "--short", "-q", "HEAD"], root).catch(() => "");
   const support = canAutoApply(opts, root);
 
@@ -136,9 +135,9 @@ export async function checkServerUpdate(opts?: ServerUpdateOptions): Promise<Ser
   if (dirty) {
     canApply = false;
     reason = "Server checkout has local changes; commit or stash them before updating.";
-  } else if (currentBranch && currentBranch !== branch) {
+  } else if (!currentBranch || currentBranch !== branch) {
     canApply = false;
-    reason = `Server is on branch ${currentBranch}, not ${branch}.`;
+    reason = `Server must be on branch ${branch} to update.`;
   }
 
   const what = `${behind} commit${behind === 1 ? "" : "s"} behind ${upstream}: ${subject}`;
@@ -150,7 +149,6 @@ export async function checkServerUpdate(opts?: ServerUpdateOptions): Promise<Ser
     channel: "git",
     branch,
     can_apply: canApply,
-    command: "gyr-update",
     message: reason ? `${what} · ${reason}` : what,
   };
   return { current, release };
@@ -171,8 +169,14 @@ export async function applyServerUpdate(opts?: ServerUpdateOptions): Promise<Ser
   if (!support.ok) {
     throw new Error(support.reason || "Automatic server updates are unavailable");
   }
-  if ((await git(["status", "--porcelain", "--untracked-files=no"], root)).length > 0) {
+  if ((await git(["status", "--porcelain", "--untracked-files=no", "--", "server", "scripts"], root)).length > 0) {
     throw new Error("Server checkout has local changes; commit or stash them before updating.");
+  }
+
+  const currentBranch = await git(["symbolic-ref", "--short", "-q", "HEAD"], root).catch(() => "");
+  const { branch } = await resolveUpstream(root);
+  if (!currentBranch || currentBranch !== branch) {
+    throw new Error(`Server must be on branch ${branch} to update.`);
   }
 
   const script = join(root, "scripts", "update-server.sh");

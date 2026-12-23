@@ -12,9 +12,16 @@ use serde::{Deserialize, Serialize};
 use crate::hermes::Provider;
 use crate::net::{Access, Auth, Target};
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChatDefaults {
+    pub model: (String, String),
+    pub effort: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub chat_defaults: Option<ChatDefaults>,
     pub url: String,
     /// `"token"` or `"password"`.
     pub mode: String,

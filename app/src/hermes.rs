@@ -767,6 +767,7 @@ pub struct Hermes {
     pub skills: Skills,
     pub projects: Projects,
     pub models: Models,
+    pub chat_defaults: Option<crate::config::ChatDefaults>,
     pub notices: Vec<(String, String, String)>,
     pub list_seq: u64,
     pub open_request: Option<String>,
@@ -816,8 +817,6 @@ pub struct HermesRelease {
     pub behind: Option<i64>,
     pub channel: Option<String>,
     pub branch: Option<String>,
-    pub can_apply: bool,
-    pub command: String,
     pub message: Option<String>,
 }
 
@@ -901,6 +900,7 @@ impl Hermes {
             skills: Skills::default(),
             projects: Projects::default(),
             models: Models::default(),
+            chat_defaults: None,
             notices: Vec::new(),
             list_seq: 0,
             open_request: None,
@@ -1227,14 +1227,14 @@ impl Hermes {
 
     fn create_session_for_draft(&mut self) {
         let mut params = json!({});
-        let draft = self.chats.get(DRAFT);
-        if let Some((provider, model)) = draft.and_then(|c| c.model.as_ref()) {
+        let (model, effort) = self.draft_pick();
+        if let Some((provider, model)) = model {
             if !provider.is_empty() && !model.is_empty() {
                 params["provider"] = json!(provider);
                 params["model"] = json!(model);
             }
         }
-        if let Some(effort) = draft.and_then(|c| c.effort.as_ref()) {
+        if let Some(effort) = effort {
             params["effort"] = json!(effort);
         }
         self.call("session.create", params, Pending::Create);
@@ -1724,7 +1724,7 @@ impl Hermes {
         if self.conn != Conn::Connected || self.hermes_update.busy() {
             return;
         }
-        let Some(release) = self.hermes_update.release().cloned().filter(|r| r.can_apply) else { return };
+        let Some(release) = self.hermes_update.release().cloned() else { return };
         let id = self.call(
             "server.update.apply",
             json!({}),
@@ -2073,13 +2073,36 @@ impl Hermes {
         });
     }
 
+    fn draft_pick(&self) -> (Option<&(String, String)>, Option<&str>) {
+        if let Some(chat) = self.chats.get(DRAFT).filter(|c| c.model.is_some()) {
+            return (chat.model.as_ref(), chat.effort.as_deref());
+        }
+        let Some(saved) = &self.chat_defaults else { return (None, None) };
+        let (slug, model) = &saved.model;
+        if self.models.loaded && !self.models.providers.iter()
+            .any(|p| &p.slug == slug && p.models.contains(model)) {
+            return (None, None);
+        }
+        let effort = saved.effort.as_deref().filter(|level| !self.models.loaded ||
+            self.models.effort_levels.get(&saved.model)
+                .is_some_and(|levels| levels.iter().any(|v| v == level)));
+        (Some(&saved.model), effort)
+    }
+
+    pub fn current_effort(&self) -> Option<&str> {
+        if self.selected.is_none() { return self.draft_pick().1; }
+        self.current()?.effort.as_deref()
+    }
+
     pub fn current_model(&self) -> Option<(String, String)> {
-        self.current().and_then(|c| c.model.clone()).or_else(|| self.models.default.clone())
+        let model = if self.selected.is_none() { self.draft_pick().0 }
+            else { self.current().and_then(|c| c.model.as_ref()) };
+        model.or(self.models.default.as_ref()).cloned()
     }
 
     pub fn pick_model(&mut self, provider: &str, model: &str) {
         let pick = (provider.to_owned(), model.to_owned());
-        let effort = self.current().filter(|c| c.model.as_ref() == Some(&pick)).and_then(|c| c.effort.clone());
+        let effort = self.current_effort().filter(|_| self.current_model().as_ref() == Some(&pick)).map(str::to_owned);
         self.set_model(pick, effort, json!({"provider": provider, "model": model}));
     }
 
@@ -2852,7 +2875,7 @@ impl Hermes {
             }
             Pending::ServerUpdateCheck => {}
             Pending::ServerUpdateApply { release } => {
-                self.hermes_update = HermesUpdate::Failed(release, msg);
+                self.hermes_update = HermesUpdate::Failed(release, update_message(msg));
             }
             Pending::Upload(chat) => self.uploaded(&chat, None, Some(msg)),
             Pending::SubagentAct { what } => self.toast(format!("Couldn't {what} that worker: {msg}"), true),
@@ -3347,6 +3370,11 @@ fn hydrate_transcript(chat: &mut Chat, items: &[Value]) {
     }
 }
 
+/// Older servers included manual shell instructions in both check and apply responses.
+fn update_message(message: String) -> String {
+    message.replace("; run `gyr-update` on the server.", ".")
+}
+
 fn parse_hermes_release(v: &Value) -> Option<HermesRelease> {
     if v.is_null() || !v.is_object() {
         return None;
@@ -3359,9 +3387,7 @@ fn parse_hermes_release(v: &Value) -> Option<HermesRelease> {
         behind: v.get("behind").and_then(Value::as_i64),
         channel: non_empty(str_of(v, "channel")),
         branch: non_empty(str_of(v, "branch")),
-        can_apply: v.get("can_apply").and_then(Value::as_bool).unwrap_or(false),
-        command: str_of(v, "command"),
-        message: non_empty(str_of(v, "message")),
+        message: non_empty(update_message(str_of(v, "message"))),
     })
 }
 
@@ -3836,6 +3862,32 @@ mod tests {
         );
         assert_eq!(h.models.default, Some(("openai".into(), "gpt-5".into())));
         assert_eq!(h.models.providers[0].models, vec!["gpt-5"]);
+    }
+
+    #[test]
+    fn new_chat_defaults_yield_to_draft_choices_and_skip_existing_chats() {
+        let mut h = Hermes::new(Net::start(|_| {}));
+        h.conn = Conn::Connected;
+        h.chat_defaults = Some(crate::config::ChatDefaults {
+            model: ("p".into(), "a".into()),
+            effort: Some("high".into()),
+        });
+        h.create_session_for_draft();
+        assert_eq!(h.sent.last().unwrap()["params"],
+            json!({"provider":"p", "model":"a", "effort":"high"}));
+        h.pick_effort("default");
+        assert_eq!(h.current_effort(), None);
+        h.pick_model("p", "b");
+        h.create_session_for_draft();
+        assert_eq!(h.sent.last().unwrap()["params"], json!({"provider":"p", "model":"b"}));
+        h.chats.remove(DRAFT);
+        assert_eq!(h.current_effort(), Some("high"));
+        h.selected = Some("existing".into());
+        assert_eq!(h.current_model(), None);
+        assert_eq!(h.current_effort(), None);
+        h.selected = None;
+        h.models.loaded = true;
+        assert_eq!(h.draft_pick(), (None, None));
     }
 
     #[test]

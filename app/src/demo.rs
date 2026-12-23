@@ -663,8 +663,6 @@ fn hermes_release() -> crate::hermes::HermesRelease {
         behind: Some(4),
         channel: Some("stable".into()),
         branch: None,
-        can_apply: true,
-        command: "gyr update".into(),
         message: None,
     }
 }
@@ -1523,7 +1521,7 @@ mod tests {
                     "behind": 2,
                     "channel": "git",
                     "branch": "main",
-                    "can_apply": true,
+                    "can_apply": false,
                     "command": "gyr-update",
                     "message": "2 commits behind origin/main: new feature"
                 }
@@ -1532,10 +1530,11 @@ mod tests {
         let release = rt.state.h.hermes_update.release().cloned().expect("server update available");
         assert_eq!(release.target.as_deref(), Some("def5678"));
         assert_eq!(release.behind, Some(2));
-        assert!(release.can_apply);
         settle(&mut rt);
         assert!(rt.find("hermes-update").is_some());
         assert!(text_shown(&rt, "Gyr def5678"));
+        assert!(text_shown(&rt, "Update"));
+        assert!(!text_shown(&rt, "Copy command"));
         assert!(text_shown(&rt, "2 commits behind origin/main: new feature"));
 
         let from = rt.state.h.sent.len();

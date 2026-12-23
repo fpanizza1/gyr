@@ -67,9 +67,14 @@ describe("Server self-update detection", () => {
       assert.equal(checked.release.branch, "main");
       assert.equal(checked.release.channel, "git");
       assert.equal(checked.release.can_apply, true);
-      assert.equal(checked.release.command, "gyr-update");
+      assert.equal("command" in checked.release, false);
       assert.match(checked.release.message ?? "", /3 commits behind origin\/main: third change/);
       assert.notEqual(checked.release.current, checked.release.target);
+
+      writeFileSync(join(local, "notes.txt"), "unrelated");
+      git(local, "add", "notes.txt");
+      const unrelated = await checkServerUpdate({ repoDir: local, platform: "linux", inService: true });
+      assert.equal(unrelated.release?.can_apply, true);
 
       // Dirty tracked files make auto-apply unavailable but still report the release.
       writeFileSync(join(local, "server", "src", "app.ts"), "local edit\n", "utf8");

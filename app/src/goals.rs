@@ -2,6 +2,18 @@ use super::*;
 use hermes::Project;
 use serde_json::{Value, json};
 
+// Translate server labels at display time, preserving the stored history.
+fn goal_display_text(value: &str) -> String {
+    for prefix in ["Wayfinder · ", "Wayfinder must ", "blocked · Wayfinder must ",
+        "Invalid Wayfinder ", "Expected a Wayfinder ", "blocked · Invalid Wayfinder ",
+        "blocked · Expected a Wayfinder "] {
+        if value.starts_with(prefix) {
+            return value.replacen("Wayfinder", "Goals", 1);
+        }
+    }
+    value.to_owned()
+}
+
 pub(super) struct Form {
     project: String,
     tab: String,
@@ -218,7 +230,7 @@ fn item(s: &State, k: &Kit, p: &Project, g: &Value, inbox: bool) -> El {
         box_ = box_.child(caption(
             k,
             format!(
-                "Wayfinder · {done}/{} decisions · {} tokens",
+                "Goals · {done}/{} decisions · {} tokens",
                 tickets.len(),
                 g["used"]
             ),
@@ -236,7 +248,7 @@ fn item(s: &State, k: &Kit, p: &Project, g: &Value, inbox: bool) -> El {
         ));
     }
     if !val(g, "note").is_empty() && (expanded || inbox || planning) {
-        box_ = box_.child(caption(k, val(g, "note")).selectable(true));
+        box_ = box_.child(caption(k, goal_display_text(val(g, "note"))).selectable(true));
     }
     if expanded {
         if planning {
@@ -334,7 +346,7 @@ fn item(s: &State, k: &Kit, p: &Project, g: &Value, inbox: bool) -> El {
             let label = if asking {
                 "Send answer"
             } else if planning {
-                "Continue Wayfinder"
+                "Continue goal"
             } else {
                 "Resume"
             };
@@ -377,7 +389,7 @@ pub(super) fn panel(s: &State, k: &Kit, p: &Project) -> El {
     };
     let mut nav = buttons();
     for (key, label) in [
-        ("new", "Wayfinder"),
+        ("new", "Goals"),
         ("settings", "Memory & limits"),
         ("activity", "Activity"),
     ] {
@@ -400,7 +412,7 @@ pub(super) fn panel(s: &State, k: &Kit, p: &Project) -> El {
         .child(nav);
     if tab == "new" {
         body = body
-            .child(caption(k, "What are you trying to figure out? Wayfinder will ask questions and map the decisions before any implementation."))
+            .child(caption(k, "What are you trying to figure out? Goals will ask questions and map out the decisions before implementation."))
             .child(
                 TextArea::new(&f.idea)
                     .auto_grow(2, 6)
@@ -410,7 +422,7 @@ pub(super) fn panel(s: &State, k: &Kit, p: &Project) -> El {
                     .build(k)
                     .key("wayfinder-idea"),
             )
-            .child(btn(k, "Start Wayfinder", true, |s| send(s, "wayfinder")));
+            .child(btn(k, "Start goal", true, |s| send(s, "wayfinder")));
     } else if tab == "settings" {
         body = body
             .child(caption(
@@ -453,7 +465,7 @@ pub(super) fn panel(s: &State, k: &Kit, p: &Project) -> El {
                         when(h["at"].as_f64().unwrap_or_default() / 1000.),
                         h["tokens"],
                         name,
-                        val(h, "text")
+                        goal_display_text(val(h, "text"))
                     ),
                 )
                 .selectable(true),
