@@ -2441,9 +2441,8 @@ fn details_card(id: &str, details: El, k: &Kit) -> El {
         .key(format!("{id}/card"))
         .w_full()
         .gap(8.0)
-        .pt(14.0)
         .px(12.0)
-        .pb(10.0)
+        .py(10.0)
         .radius(10.0)
         .fill(c.layer_01)
         .border(1.0, c.border_base)
@@ -2465,7 +2464,7 @@ fn is_blank_tool(item: &Item) -> bool {
 }
 
 /// A run of one or more tool calls rendered as a friendly summary word with an inline chevron;
-/// clicking the word smoothly expands the technical details card with the perched Gyrfalcon on top.
+/// clicking the word smoothly expands the technical details card underneath.
 fn tool_group(s: &State, key: &str, chat: &Chat, start: usize, end: usize, k: &Kit, dark: bool, touch: bool) -> El {
     let c = &k.c;
     let id = format!("{key}/{start}");
@@ -2478,60 +2477,34 @@ fn tool_group(s: &State, key: &str, chat: &Chat, start: usize, end: usize, k: &K
     let running = visible_tools.iter().any(|t| matches!(t, Item::Tool { done: false, .. }));
     let (pose, friendly) = mascot::tool_run_summary(&visible_tools);
 
-    let header = if open {
-        // Leave room for the expanded activity glyph.
-        row()
-            .key(format!("{id}/head"))
-            .w_full()
-            .h(38.0)
-            .pl(54.0)
-            .pb(4.0)
-            .items_end()
-            .child(disclosure_label(id.clone(), friendly, true, true, k))
+    let mark = if running {
+        mascot::sprite(pose, dark, &s.cfg.accent, 34.0)
     } else {
-        let mark = if running {
-            mascot::sprite(pose, dark, &s.cfg.accent, 40.0)
-        } else {
-            row().gap(2.0).center_y().children([6.0, 14.0, 10.0, 5.0].into_iter().map(|h| {
-                el().size(2.5, h).radius(1.25).fill(c.icon_accent)
-            }))
-        };
-        row()
-            .key(format!("{id}/head"))
-            .w_full()
-            .gap(6.0)
-            .center_y()
-            .child(mark)
-            .child(disclosure_label(id.clone(), friendly, false, true, k))
+        row().gap(2.0).center_y().children([6.0, 14.0, 10.0, 5.0].into_iter().map(|h| {
+            el().size(2.5, h).radius(1.25).fill(c.icon_accent)
+        }))
     };
+    let header = row()
+        .key(format!("{id}/head"))
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(mark)
+        .child(disclosure_label(id.clone(), friendly, open, true, k));
 
-    let mut group = col().w_full().key(format!("tools/{id}")).child(header);
+    let mut group = col().w_full().gap(6.0).key(format!("tools/{id}")).child(header);
     if open {
         let list = visible_indices.into_iter().fold(col().w_full().gap(8.0), |list, j| {
             list.child(item_view(key, j, &chat.items[j], &s.downloads, s.downloads_rev, k, dark, !touch))
         });
-        group = group
-            .child(details_card(&id, list, k))
-            .child(
-                mascot::sprite(mascot::Pose::Sitting, dark, &s.cfg.accent, 48.0)
-                    .key(format!("{id}/sitter"))
-                    .pin(Some(4.0), Some(0.0), None, None)
-                    .paint_order(1)
-                    .transition(
-                        rune::Transition::offset(0.0, -8.0).combined(rune::Transition::opacity()),
-                    )
-                    .transition_motion(
-                        rune::Curve::tween(0.22, rune::Easing::EASE_OUT),
-                        rune::Curve::tween(0.14, rune::Easing::EASE_IN),
-                    ),
-            );
+        group = group.child(details_card(&id, list, k));
     }
     group
 }
 
-/// The active turn indicator: animated Gyrfalcon mascot paired with a friendly status word.
+/// The active turn indicator: minimal animated glyph paired inline with a friendly status word.
 /// When technical details exist, the status word itself carries a rotating arrow and smoothly
-/// reveals the technical details card with the falcon perched on top of it.
+/// reveals the technical details card underneath.
 fn activity_row(
     s: &State,
     key: &str,
@@ -2550,27 +2523,15 @@ fn activity_row(
     let id = format!("{key}/activity");
     let open = has_details && s.open_tools.contains(&id);
 
-    // Keep one stable container & sprite slot so expanding/collapsing glides smoothly without hard swaps.
-    let header = if open {
-        row()
-            .key("activity-head")
-            .w_full()
-            .h(38.0)
-            .pl(54.0)
-            .pb(4.0)
-            .items_end()
-            .child(disclosure_label(id.clone(), label, true, true, k))
-    } else {
-        row()
-            .key("activity-head")
-            .w_full()
-            .h(48.0)
-            .pl(54.0)
-            .center_y()
-            .child(disclosure_label(id.clone(), label, false, has_details, k))
-    };
+    let header = row()
+        .key("activity-head")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(mascot::sprite(pose, dark, &s.cfg.accent, 36.0).key("activity-mascot"))
+        .child(disclosure_label(id.clone(), label, open, has_details, k));
 
-    let mut block = col().w_full().key("activity").child(header);
+    let mut block = col().w_full().gap(6.0).key("activity").child(header);
     if open {
         let mut details = col().w_full().gap(8.0);
         if let Some(status_text) = tech_status {
@@ -2588,15 +2549,7 @@ fn activity_row(
         block = block.child(details_card(&id, details, k));
     }
 
-    // Single persistent mascot sprite: transitions smoothly from active pose to sitting on the card edge.
-    let sprite = mascot::sprite(if open { mascot::Pose::Sitting } else { pose }, dark, &s.cfg.accent, 48.0)
-        .key("activity-mascot")
-        .pin(Some(0.0), Some(0.0), None, None)
-        .offset(if open { 4.0 } else { 0.0 }, 0.0)
-        .offset_motion(rune::Curve::tween(0.20, rune::Easing::EASE_OUT))
-        .paint_order(1);
-
-    block.child(sprite)
+    block
 }
 
 fn choice_label(choice: &str) -> String {

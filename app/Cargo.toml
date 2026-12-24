@@ -1,6 +1,6 @@
 [package]
 name = "gyr"
-version = "0.0.20"
+version = "0.0.21"
 license = "MIT"
 edition = "2024"
 description = "Native GPU client for the Gyr durable AI agent, built on Rune."
