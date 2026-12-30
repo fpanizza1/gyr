@@ -27,6 +27,29 @@ const MIN_EMAIL_INTERVAL_S = 30;
 const DEFAULT_FILE_DEBOUNCE_MS = 1_000;
 const SERVER_STARTED_DELAY_MS = 50;
 const MAX_FEED_SEEN_IDS = 500;
+/** Run-log rows kept per automation; older rows are dropped as new ones arrive. */
+const MAX_RUNS_PER_JOB = 200;
+/** Characters of a run's output kept for the history view. */
+const RUN_DETAIL_MAX = 2_000;
+
+/** Readable status for a poll check that produced no run, keyed by the skip reason. */
+const SKIP_LABELS: Record<string, string> = {
+  cooldown: "skipped (cooldown)",
+  check_cmd: "skipped (check_cmd)",
+  no_check_cmd: "skipped (no check_cmd)",
+  not_modified: "skipped (not modified)",
+  no_new_items: "skipped (no new items)",
+  unchanged: "skipped (unchanged)",
+  no_output: "skipped (no output)",
+  exit_zero: "skipped (exit zero)",
+  no_new_mail: "skipped (no new mail)",
+  baseline: "baseline",
+  missing_url: "error: missing url",
+  missing_command: "error: missing command",
+  missing_credentials: "error: missing IMAP credentials",
+  fetch_error: "error: fetch failed",
+  imap_error: "error: IMAP failed",
+};
 
 export const VALID_TRIGGER_TYPES: ReadonlySet<TriggerType> = new Set([
   "schedule",
@@ -116,6 +139,18 @@ export interface CronRunResult {
   reply?: string;
 }
 
+/** One row of an automation's run history: a run, a skipped check, or an error. */
+export interface CronRun {
+  id: number;
+  job_id: string;
+  started_at: number;
+  status: string;
+  detail?: string;
+  session_id?: string;
+  /** What started it: `schedule`, `manual`, `webhook`, `event`, `http_watch`, `command_watch`, `file_watch`, `email`. */
+  source?: string;
+}
+
 interface InternalCronJob {
   id: string;
   name: string;
@@ -143,6 +178,8 @@ interface ExecuteOptions {
   manual?: boolean;
   /** If triggered directly by an internal event, used for cascade recursion guards. */
   causedByEvent?: AutomationEventName;
+  /** Run-log source label; defaults to `manual` or the job's trigger type. */
+  source?: string;
 }
 
 interface FeedItem {
@@ -202,6 +239,21 @@ export class CronScheduler {
         trigger_state_json TEXT,
         cooldown_seconds INTEGER NOT NULL DEFAULT 0
       );
+    `);
+
+    // One row per run (or skipped check) so the app can show a full history, including jobs that
+    // never wake an agent (script_only) and poll triggers that find nothing.
+    this.#db.exec(`
+      CREATE TABLE IF NOT EXISTS cron_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        job_id TEXT NOT NULL,
+        started_at INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        detail TEXT,
+        session_id TEXT,
+        source TEXT
+      );
+      CREATE INDEX IF NOT EXISTS cron_runs_by_job ON cron_runs (job_id, id DESC);
     `);
 
     const cols = new Set(
@@ -433,6 +485,7 @@ export class CronScheduler {
     this.#stopTrigger(id);
     const res = this.#db.prepare(`DELETE FROM cron_jobs WHERE id = ?`).run(id);
     if (res.changes > 0) {
+      this.#db.prepare(`DELETE FROM cron_runs WHERE job_id = ?`).run(id);
       this.#deps.onChanged?.(id);
       return true;
     }
@@ -497,7 +550,7 @@ export class CronScheduler {
     }
 
     if (this.#isInCooldown(job, Date.now())) {
-      this.#recordStatus(job.id, "skipped (cooldown)");
+      this.#recordStatus(job.id, "skipped (cooldown)", { detail: `webhook ${slug}`, source: "webhook" });
       return { ok: true, status: 202, skipped: "cooldown", job_id: job.id };
     }
 
@@ -505,12 +558,13 @@ export class CronScheduler {
     const clipped = clipText(payloadText, CHECK_CMD_MAX_OUTPUT);
 
     // Stamp last_run_at synchronously to guard against back-to-back webhook races before async turn settles.
-    this.#recordRun(job.id, Date.now(), "triggered (webhook)", undefined);
+    this.#recordRun(job.id, Date.now(), "triggered (webhook)", undefined, { detail: clipped, source: "webhook" });
 
     void this.#executeJob(job, {
       triggerContext: `[webhook payload]\n${clipped}`,
       triggerPayload: clipped,
       manual: true, // cooldown already checked & stamped above
+      source: "webhook",
     }).catch(() => {});
 
     return { ok: true, status: 202, triggered: true, job_id: job.id };
@@ -543,6 +597,7 @@ export class CronScheduler {
         triggerContext: `[event: ${eventName}]\n${payloadText}`,
         triggerPayload: payloadText,
         causedByEvent: eventName,
+        source: "event",
       }).catch(() => {});
     }
   }
@@ -552,9 +607,11 @@ export class CronScheduler {
     const manual = Boolean(options?.manual);
 
     if (!manual && this.#isInCooldown(job, now)) {
-      this.#recordStatus(job.id, "skipped (cooldown)");
+      this.#recordStatus(job.id, "skipped (cooldown)", { source: options?.source });
       return { skipped: true, reason: "cooldown" };
     }
+
+    const source = options?.source ?? (manual ? "manual" : job.trigger_type);
 
     if (job.one_shot) {
       this.#db.prepare(`UPDATE cron_jobs SET enabled = 0 WHERE id = ?`).run(job.id);
@@ -571,13 +628,16 @@ export class CronScheduler {
     if (job.check_cmd && job.check_cmd.trim()) {
       const checkOut = await this.#runCheckCmd(job.check_cmd, options?.triggerPayload);
       if (checkOut === null) {
-        this.#recordRun(job.id, now, "skipped (check_cmd)", undefined);
+        this.#recordRun(job.id, now, "skipped (check_cmd)", undefined, {
+          detail: "check_cmd printed nothing or exited non-zero",
+          source,
+        });
         return { skipped: true, reason: "check_cmd" };
       }
       const clipped = clipText(checkOut, CHECK_CMD_MAX_OUTPUT);
 
       if (job.script_only) {
-        this.#recordRun(job.id, now, "ok (script_only)", undefined);
+        this.#recordRun(job.id, now, "ok (script_only)", undefined, { detail: clipped, source });
         if (job.deliver_push && !isSilenceReply(clipped)) {
           await this.#deps.push.pushAll({
             kind: "cron",
@@ -599,7 +659,7 @@ export class CronScheduler {
     } else if (job.script_only) {
       if (options?.triggerPayload) {
         const clipped = clipText(options.triggerPayload, CHECK_CMD_MAX_OUTPUT);
-        this.#recordRun(job.id, now, "ok (script_only)", undefined);
+        this.#recordRun(job.id, now, "ok (script_only)", undefined, { detail: clipped, source });
         if (job.deliver_push && !isSilenceReply(clipped)) {
           await this.#deps.push.pushAll({
             kind: "cron",
@@ -616,7 +676,7 @@ export class CronScheduler {
         });
         return { reply: clipped };
       }
-      this.#recordRun(job.id, now, "skipped (no check_cmd)", undefined);
+      this.#recordRun(job.id, now, "skipped (no check_cmd)", undefined, { source });
       return { skipped: true, reason: "no_check_cmd" };
     }
 
@@ -629,7 +689,7 @@ export class CronScheduler {
         prompt: promptToRun,
       });
 
-      this.#recordRun(job.id, now, "ok", sessionId);
+      this.#recordRun(job.id, now, "ok", sessionId, { detail: reply, source });
 
       if (job.deliver_push && reply.trim() && !isSilenceReply(reply)) {
         await this.#deps.push.pushAll({
@@ -651,7 +711,7 @@ export class CronScheduler {
       return { sessionId, reply };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.#recordRun(job.id, now, `error: ${msg.slice(0, 200)}`, undefined);
+      this.#recordRun(job.id, now, `error: ${msg.slice(0, 200)}`, undefined, { detail: msg, source });
       this.emitEvent("job.failed", {
         job_id: job.id,
         name: job.name,
@@ -664,7 +724,7 @@ export class CronScheduler {
 
   async #pollHttpWatch(job: InternalCronJob): Promise<CronRunResult> {
     const url = asNonEmptyString(job.trigger_config.url);
-    if (!url) return { skipped: true, reason: "missing_url" };
+    if (!url) return this.#skipRun(job, "missing_url");
 
     const mode = asNonEmptyString(job.trigger_config.mode) ?? "auto";
     const state = job.trigger_state;
@@ -691,15 +751,15 @@ export class CronScheduler {
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.#recordStatus(job.id, `error: ${msg.slice(0, 160)}`);
+      this.#recordStatus(job.id, `error: ${msg.slice(0, 160)}`, { detail: url, source: "http_watch" });
       return { skipped: true, reason: "fetch_error" };
     }
 
     if (res.status === 304) {
-      return { skipped: true, reason: "not_modified" };
+      return this.#skipRun(job, "not_modified", { detail: url, source: "http_watch" });
     }
     if (!res.ok) {
-      this.#recordStatus(job.id, `error: HTTP ${res.status}`);
+      this.#recordStatus(job.id, `error: HTTP ${res.status}`, { detail: url, source: "http_watch" });
       return { skipped: true, reason: `http_${res.status}` };
     }
 
@@ -723,7 +783,7 @@ export class CronScheduler {
       if (!prevSeen) {
         const seenIds = uniqueTail(items.map((i) => i.id), MAX_FEED_SEEN_IDS);
         this.#saveState(job.id, { ...headerState, seen_ids: seenIds });
-        this.#recordStatus(job.id, "baseline");
+        this.#recordStatus(job.id, "baseline", { detail: `${items.length} feed item(s)`, source: "http_watch" });
         return { skipped: true, reason: "baseline" };
       }
 
@@ -733,7 +793,7 @@ export class CronScheduler {
       this.#saveState(job.id, { ...headerState, seen_ids: mergedIds });
 
       if (newItems.length === 0) {
-        return { skipped: true, reason: "no_new_items" };
+        return this.#skipRun(job, "no_new_items", { detail: url, source: "http_watch" });
       }
 
       const summary = newItems
@@ -743,6 +803,7 @@ export class CronScheduler {
       return this.#executeJob(job, {
         triggerContext: `[new feed items]\n${clipped}`,
         triggerPayload: clipped,
+        source: "http_watch",
       });
     }
 
@@ -750,7 +811,7 @@ export class CronScheduler {
     const prevHash = typeof state.sha256 === "string" ? state.sha256 : undefined;
     if (!prevHash) {
       this.#saveState(job.id, { ...headerState, sha256: hash });
-      this.#recordStatus(job.id, "baseline");
+      this.#recordStatus(job.id, "baseline", { detail: url, source: "http_watch" });
       return { skipped: true, reason: "baseline" };
     }
 
@@ -758,7 +819,7 @@ export class CronScheduler {
       if (etag !== state.etag || lastModified !== state.last_modified) {
         this.#saveState(job.id, { ...state, ...headerState });
       }
-      return { skipped: true, reason: "unchanged" };
+      return this.#skipRun(job, "unchanged", { detail: url, source: "http_watch" });
     }
 
     this.#saveState(job.id, { ...headerState, sha256: hash });
@@ -766,27 +827,30 @@ export class CronScheduler {
     return this.#executeJob(job, {
       triggerContext: `[page changed: ${url}]\n${excerpt}`,
       triggerPayload: excerpt,
+      source: "http_watch",
     });
   }
 
   async #pollCommandWatch(job: InternalCronJob, opts?: { manual?: boolean }): Promise<CronRunResult> {
     const command = asNonEmptyString(job.trigger_config.command);
-    if (!command) return { skipped: true, reason: "missing_command" };
+    if (!command) return this.#skipRun(job, "missing_command");
 
     const match = (asNonEmptyString(job.trigger_config.match) ?? "non_empty") as "non_empty" | "non_zero" | "changed";
     const { exitCode, stdout, stderr } = await this.#runCommandRaw(command);
     const trimmedStdout = stdout.trim();
     const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n");
+    const source = opts?.manual ? "manual" : "command_watch";
+    const note = exitCode === 0 ? command : `${command} (exit ${exitCode})`;
 
     let triggerPayload: string | undefined;
     if (match === "non_empty") {
       if (!opts?.manual && (exitCode !== 0 || trimmedStdout.length === 0)) {
-        return { skipped: true, reason: "no_output" };
+        return this.#skipRun(job, "no_output", { detail: note, source });
       }
       triggerPayload = trimmedStdout || combined;
     } else if (match === "non_zero") {
       if (!opts?.manual && exitCode === 0) {
-        return { skipped: true, reason: "exit_zero" };
+        return this.#skipRun(job, "exit_zero", { detail: note, source });
       }
       triggerPayload = combined || `exit code ${exitCode}`;
     } else if (match === "changed") {
@@ -794,11 +858,11 @@ export class CronScheduler {
       const prevHash = typeof job.trigger_state.sha256 === "string" ? job.trigger_state.sha256 : undefined;
       if (!prevHash && !opts?.manual) {
         this.#saveState(job.id, { sha256: hash });
-        this.#recordStatus(job.id, "baseline");
+        this.#recordStatus(job.id, "baseline", { detail: note, source });
         return { skipped: true, reason: "baseline" };
       }
       if (!opts?.manual && prevHash === hash) {
-        return { skipped: true, reason: "unchanged" };
+        return this.#skipRun(job, "unchanged", { detail: note, source });
       }
       this.#saveState(job.id, { sha256: hash });
       triggerPayload = combined || "(empty output)";
@@ -809,6 +873,7 @@ export class CronScheduler {
       triggerContext: `[command_watch output (${match}, exit=${exitCode})]\n${clipped}`,
       triggerPayload: clipped,
       manual: opts?.manual,
+      source,
     });
   }
 
@@ -818,7 +883,7 @@ export class CronScheduler {
     const username = asNonEmptyString(cfg.username);
     const password = typeof cfg.password === "string" ? cfg.password : "";
     if (!host || !username || !password) {
-      this.#recordStatus(job.id, "error: missing IMAP credentials");
+      this.#recordStatus(job.id, "error: missing IMAP credentials", { source: "email" });
       return { skipped: true, reason: "missing_credentials" };
     }
 
@@ -844,11 +909,11 @@ export class CronScheduler {
 
       this.#saveState(job.id, { last_uid: res.highestUid });
       if (res.isBaseline) {
-        this.#recordStatus(job.id, "baseline");
+        this.#recordStatus(job.id, "baseline", { detail: mailbox, source: "email" });
         return { skipped: true, reason: "baseline" };
       }
       if (res.messages.length === 0) {
-        return { skipped: true, reason: "no_new_mail" };
+        return this.#skipRun(job, "no_new_mail", { detail: mailbox, source: "email" });
       }
 
       const summary = res.messages
@@ -864,10 +929,11 @@ export class CronScheduler {
       return this.#executeJob(job, {
         triggerContext: `[new email messages]\n${clipped}`,
         triggerPayload: clipped,
+        source: "email",
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.#recordStatus(job.id, `error: ${msg.slice(0, 160)}`);
+      this.#recordStatus(job.id, `error: ${msg.slice(0, 160)}`, { detail: `${username}@${host}`, source: "email" });
       return { skipped: true, reason: "imap_error" };
     }
   }
@@ -911,7 +977,13 @@ export class CronScheduler {
     return now - job.last_run_at < job.cooldown_seconds * 1000;
   }
 
-  #recordRun(id: string, runAt: number, status: string, sessionId: string | undefined): void {
+  #recordRun(
+    id: string,
+    runAt: number,
+    status: string,
+    sessionId: string | undefined,
+    opts?: { detail?: string; source?: string },
+  ): void {
     if (sessionId !== undefined) {
       this.#db
         .prepare(`UPDATE cron_jobs SET last_run_at = ?, last_status = ?, last_session_id = ? WHERE id = ?`)
@@ -921,12 +993,72 @@ export class CronScheduler {
         .prepare(`UPDATE cron_jobs SET last_run_at = ?, last_status = ? WHERE id = ?`)
         .run(runAt, status, id);
     }
+    this.#logRun(id, { startedAt: runAt, status, detail: opts?.detail, sessionId, source: opts?.source });
     this.#deps.onChanged?.(id);
   }
 
-  #recordStatus(id: string, status: string): void {
+  #recordStatus(id: string, status: string, opts?: { detail?: string; source?: string }): void {
     this.#db.prepare(`UPDATE cron_jobs SET last_status = ? WHERE id = ?`).run(status, id);
+    this.#logRun(id, { startedAt: Date.now(), status, detail: opts?.detail, source: opts?.source });
     this.#deps.onChanged?.(id);
+  }
+
+  /** Log a check that produced no run (nothing new, unchanged, baseline, cooldown, error). */
+  #skipRun(job: InternalCronJob, reason: string, opts?: { detail?: string; source?: string }): CronRunResult {
+    this.#logRun(job.id, {
+      startedAt: Date.now(),
+      status: SKIP_LABELS[reason] ?? `skipped (${reason.replace(/_/g, " ")})`,
+      detail: opts?.detail,
+      source: opts?.source ?? job.trigger_type,
+    });
+    return { skipped: true, reason };
+  }
+
+  /** Append one row to an automation's run history and drop all but the newest `MAX_RUNS_PER_JOB`. */
+  #logRun(
+    jobId: string,
+    run: { startedAt: number; status: string; detail?: string; sessionId?: string; source?: string },
+  ): void {
+    const detail = run.detail?.trim();
+    this.#db
+      .prepare(`INSERT INTO cron_runs (job_id, started_at, status, detail, session_id, source) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run(
+        jobId,
+        run.startedAt,
+        clipText(run.status, 200),
+        detail ? clipText(detail, RUN_DETAIL_MAX) : null,
+        run.sessionId ?? null,
+        run.source ?? null,
+      );
+    this.#db
+      .prepare(
+        `DELETE FROM cron_runs WHERE job_id = ? AND id NOT IN (SELECT id FROM cron_runs WHERE job_id = ? ORDER BY id DESC LIMIT ?)`,
+      )
+      .run(jobId, jobId, MAX_RUNS_PER_JOB);
+  }
+
+  /** Newest-first run history of one automation. */
+  listRuns(id: string, limit = MAX_RUNS_PER_JOB): CronRun[] {
+    const capped = Math.min(Math.max(Math.trunc(limit) || MAX_RUNS_PER_JOB, 1), MAX_RUNS_PER_JOB);
+    const rows = this.#db
+      .prepare(`SELECT * FROM cron_runs WHERE job_id = ? ORDER BY id DESC LIMIT ?`)
+      .all(id, capped) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: Number(row.id),
+      job_id: String(row.job_id),
+      started_at: Number(row.started_at),
+      status: String(row.status),
+      ...(typeof row.detail === "string" && row.detail ? { detail: row.detail } : {}),
+      ...(typeof row.session_id === "string" && row.session_id ? { session_id: row.session_id } : {}),
+      ...(typeof row.source === "string" && row.source ? { source: row.source } : {}),
+    }));
+  }
+
+  #runCount(id: string): number {
+    const row = this.#db.prepare(`SELECT COUNT(*) AS n FROM cron_runs WHERE job_id = ?`).get(id) as
+      | { n?: number }
+      | undefined;
+    return Number(row?.n ?? 0);
   }
 
   #saveState(id: string, state: Record<string, unknown>): void {
@@ -1017,7 +1149,7 @@ export class CronScheduler {
 
     const watchPath = resolve(expandHomePath(rawPath));
     if (!existsSync(watchPath)) {
-      this.#recordStatus(job.id, "waiting (path not found)");
+      this.#recordStatus(job.id, "waiting (path not found)", { detail: watchPath, source: "file_watch" });
       return;
     }
 
@@ -1058,6 +1190,7 @@ export class CronScheduler {
           void this.#executeJob(latest, {
             triggerContext: `[file watch events]\n${summary}`,
             triggerPayload: summary,
+            source: "file_watch",
           }).catch(() => {});
         }, debounceMs);
         timer.unref();
@@ -1065,13 +1198,13 @@ export class CronScheduler {
       });
 
       watcher.on("error", () => {
-        this.#recordStatus(job.id, "error: file_watch error");
+        this.#recordStatus(job.id, "error: file_watch error", { detail: watchPath, source: "file_watch" });
         this.#stopTrigger(job.id);
       });
       this.#watchers.set(job.id, watcher);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.#recordStatus(job.id, `error: ${msg.slice(0, 120)}`);
+      this.#recordStatus(job.id, `error: ${msg.slice(0, 120)}`, { detail: watchPath, source: "file_watch" });
     }
   }
 
@@ -1334,6 +1467,7 @@ export class CronScheduler {
       ...(publicConfig !== undefined ? { trigger_config: publicConfig } : {}),
       trigger_summary: computeTriggerSummary(job),
       cooldown_seconds: job.cooldown_seconds,
+      run_count: this.#runCount(job.id),
       ...(webhookSlug ? { webhook_url: `/api/hooks/${webhookSlug}` } : {}),
       ...(webhookSecret ? { webhook_secret: webhookSecret } : {}),
     };

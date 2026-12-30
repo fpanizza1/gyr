@@ -619,6 +619,7 @@ enum Pending {
     Rewind { chat: String },
     Fork { parent: String },
     CronList,
+    CronRuns(String),
     CronAct(String),
     CronRun(String),
     SkillList,
@@ -673,6 +674,29 @@ pub struct CronJob {
     pub webhook_url: String,
     pub webhook_secret: String,
     pub script_only: bool,
+    /// Rows in this automation's run history (`run_count`), or the run chats on an older server.
+    pub run_count: u64,
+}
+
+/// One row of an automation's run history (`cron.runs`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CronRun {
+    pub status: String,
+    pub detail: String,
+    pub source: String,
+    /// The run chat, when the run woke an agent: those rows open.
+    pub session_id: Option<String>,
+    pub started_at: f64,
+}
+
+/// One automation's run history, fetched when its history view opens.
+#[derive(Default)]
+pub struct CronRuns {
+    pub runs: Vec<CronRun>,
+    pub loaded: bool,
+    pub loading: bool,
+    /// The server has no `cron.runs` (older build), or the call failed: fall back to run chats.
+    pub unavailable: bool,
 }
 
 #[derive(Default)]
@@ -764,6 +788,7 @@ pub struct Hermes {
     pub searching: bool,
     search_want: String,
     pub cron: Cron,
+    pub cron_runs: HashMap<String, CronRuns>,
     pub skills: Skills,
     pub projects: Projects,
     pub models: Models,
@@ -897,6 +922,7 @@ impl Hermes {
             searching: false,
             search_want: String::new(),
             cron: Cron::default(),
+            cron_runs: HashMap::new(),
             skills: Skills::default(),
             projects: Projects::default(),
             models: Models::default(),
@@ -1780,6 +1806,21 @@ impl Hermes {
         self.call("cron.run", json!({"id": job}), Pending::CronRun(job.to_owned()));
     }
 
+    /// Fetch one automation's run history. Cached per job; a failed call falls back to run chats.
+    pub fn cron_runs(&mut self, job: &str) {
+        let entry = self.cron_runs.entry(job.to_owned()).or_default();
+        if entry.loaded || entry.loading {
+            return;
+        }
+        entry.loading = true;
+        self.call("cron.runs", json!({"id": job, "limit": 200}), Pending::CronRuns(job.to_owned()));
+    }
+
+    /// Forget one automation's fetched history, so the next open asks again.
+    pub fn cron_runs_invalidate(&mut self, job: &str) {
+        self.cron_runs.remove(job);
+    }
+
     // ------------------------------------------------------------ skills & marketplace
 
     pub fn skills_refresh(&mut self) {
@@ -2612,6 +2653,22 @@ impl Hermes {
                 }
                 self.cron_refresh();
                 self.refresh_list();
+                // The run just landed in the log: show it when the history view is open.
+                let was_open = self.cron_runs.remove(&job).is_some();
+                if was_open {
+                    self.cron_runs(&job);
+                }
+            }
+            Pending::CronRuns(job) => {
+                let entry = self.cron_runs.entry(job.clone()).or_default();
+                entry.loading = false;
+                entry.loaded = true;
+                entry.unavailable = false;
+                entry.runs = r
+                    .get("runs")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(cron_run).collect())
+                    .unwrap_or_default();
             }
             Pending::SkillList => {
                 self.skills.loading = false;
@@ -2852,6 +2909,13 @@ impl Hermes {
                 self.toast(msg, true);
                 self.cron_refresh();
             }
+            Pending::CronRuns(job) => {
+                // No run log on this server (older build), or the call failed: use run chats.
+                let entry = self.cron_runs.entry(job).or_default();
+                entry.loading = false;
+                entry.loaded = true;
+                entry.unavailable = true;
+            }
             Pending::SkillList => {
                 self.skills.loading = false;
                 self.skills.loaded = true;
@@ -2999,6 +3063,12 @@ impl Hermes {
             "cron.changed" => {
                 if self.cron.loaded {
                     self.cron_refresh();
+                }
+                // A job that ran again: drop its cached run log and fetch it afresh, so an open
+                // history view shows the new run.
+                let job = payload.get("job_id").and_then(Value::as_str).unwrap_or("").to_owned();
+                if !job.is_empty() && self.cron_runs.remove(&job).is_some() {
+                    self.cron_runs(&job);
                 }
                 return;
             }
@@ -3482,7 +3552,23 @@ fn cron_job(j: &Value) -> CronJob {
         webhook_url: str_of(j, "webhook_url"),
         webhook_secret: str_of(j, "webhook_secret"),
         script_only: j.get("script_only").and_then(Value::as_bool).unwrap_or(false),
+        run_count: j.get("run_count").and_then(Value::as_u64).unwrap_or(0),
     }
+}
+
+/// One `cron.runs` row. `id` and `job_id` are not kept: the view only shows and opens runs.
+fn cron_run(r: &Value) -> Option<CronRun> {
+    let status = str_of(r, "status");
+    if status.trim().is_empty() {
+        return None;
+    }
+    Some(CronRun {
+        status,
+        detail: str_of(r, "detail"),
+        source: str_of(r, "source"),
+        session_id: non_empty(str_of(r, "session_id")),
+        started_at: ms_to_secs(r.get("started_at")),
+    })
 }
 
 fn format_timestamp(v: Option<&Value>) -> String {

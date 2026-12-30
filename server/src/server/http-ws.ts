@@ -727,6 +727,12 @@ export class GyrServer {
         if (!job) throw new RpcError(-32004, `Automation not found: ${id}`);
         return { job };
       }
+      case "cron.runs":
+      case "automation.runs": {
+        const id = requireString(params.id, "id");
+        const limit = typeof params.limit === "number" ? params.limit : undefined;
+        return { runs: rt.cron.listRuns(id, limit) };
+      }
       case "cron.run":
       case "automation.run": {
         const id = requireString(params.id, "id");

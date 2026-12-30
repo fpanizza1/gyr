@@ -22,6 +22,7 @@ export interface GyrConfig {
     pass?: string;
   };
   defaultModel?: ModelRef;
+  defaultEffort?: string;
   cheapModel?: ModelRef;
   subagentModel?: ModelRef;
   cronCatchUpMissed: boolean;
@@ -153,6 +154,7 @@ export function loadConfig(overrides?: Partial<{ dataDir: string; port: number; 
       pass: process.env.GYR_AUTH_PASS?.trim() || undefined,
     },
     defaultModel: parseModelRef(process.env.GYR_DEFAULT_MODEL),
+    defaultEffort: process.env.GYR_DEFAULT_EFFORT?.trim() || undefined,
     cheapModel: parseModelRef(process.env.GYR_CHEAP_MODEL),
     subagentModel: parseModelRef(process.env.GYR_SUBAGENT_MODEL),
     cronCatchUpMissed: (process.env.GYR_CRON_CATCH_UP_MISSED ?? "true").trim().toLowerCase() !== "false",

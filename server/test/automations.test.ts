@@ -206,6 +206,20 @@ describe("Automations multi-trigger engine", () => {
       assert.equal(rEnv.triggered, true);
       await waitFor(() => scheduler.get(hookEnv.id)?.last_status === "ok (script_only)");
 
+      // Every webhook run lands in the run log, with the trigger named and the output kept.
+      const envRuns = scheduler.listRuns(hookEnv.id);
+      assert.equal(envRuns[0].status, "ok (script_only)");
+      assert.equal(envRuns[0].source, "webhook");
+      assert.equal(envRuns[0].detail, "got:XYZ");
+      assert.ok(envRuns.length >= 2, "the webhook kick-off is logged too");
+      assert.equal(envRuns[1].status, "triggered (webhook)");
+      const hookRuns = scheduler.listRuns(hook1.id);
+      assert.ok(
+        hookRuns.some((r) => r.status === "skipped (cooldown)" && r.source === "webhook"),
+        `webhook cooldown skip is logged: ${JSON.stringify(hookRuns)}`,
+      );
+      assert.ok(hookRuns.some((r) => r.status === "ok" && r.session_id === "s-1"));
+
       scheduler.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -434,6 +448,16 @@ describe("Automations multi-trigger engine", () => {
       assert.ok(woken[1].includes("Release 2.0"));
       assert.ok(!woken[1].includes("Release 1.0"));
 
+      // Checks that found nothing are history rows too: baseline, 304, unchanged, no new items.
+      const pageRuns = scheduler.listRuns(pageJob.id).map((r) => r.status);
+      assert.deepEqual(pageRuns, ["ok", "skipped (unchanged)", "skipped (not modified)", "baseline"]);
+      assert.ok(scheduler.listRuns(pageJob.id).every((r) => r.source === "http_watch"));
+      assert.deepEqual(
+        scheduler.listRuns(rssJob.id).map((r) => r.status),
+        ["ok", "skipped (no new items)", "baseline"],
+      );
+      assert.equal(scheduler.get(pageJob.id)?.run_count, 4);
+
       scheduler.close();
     } finally {
       await new Promise<void>((res) => (httpServer ? httpServer.close(() => res()) : res()));
@@ -482,7 +506,109 @@ describe("Automations multi-trigger engine", () => {
       assert.ok(woken[0].includes("[file watch events]"));
       assert.ok(woken[0].includes("note.txt"));
 
+      // A file event that runs the job leaves a history row, and deleting it drops the history.
+      const watchRuns = scheduler.listRuns(watchJob.id);
+      assert.equal(watchRuns[0].status, "ok");
+      assert.equal(watchRuns[0].source, "file_watch");
+      assert.ok(watchRuns[0].session_id);
+
       scheduler.delete(watchJob.id);
+      scheduler.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("run history: logs every run (script_only, skipped checks, agent turns), newest first, and trims", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gyr-runs-"));
+    try {
+      const scheduler = makeTempScheduler(dir, async () => ({ sessionId: "s-1", reply: "All good." }));
+
+      // A script_only check that prints nothing still leaves a history row.
+      const quiet = scheduler.create({
+        name: "Quiet watchdog",
+        schedule: "0 9 * * *",
+        prompt: "",
+        script_only: true,
+        check_cmd: "true",
+        deliver_push: false,
+      });
+      await scheduler.runNow(quiet.id);
+      const quietRuns = scheduler.listRuns(quiet.id);
+      assert.equal(quietRuns.length, 1);
+      assert.equal(quietRuns[0].status, "skipped (check_cmd)");
+      assert.equal(quietRuns[0].source, "manual");
+      assert.equal(scheduler.get(quiet.id)?.run_count, 1);
+
+      // A script_only run with output keeps the output as the run detail.
+      const hit = scheduler.create({
+        name: "Hit watchdog",
+        schedule: "0 9 * * *",
+        prompt: "",
+        script_only: true,
+        check_cmd: "node -e \"console.log('new game: Nothing Is Forever')\"",
+        deliver_push: false,
+      });
+      await scheduler.runNow(hit.id);
+      const hitRun = scheduler.listRuns(hit.id)[0];
+      assert.equal(hitRun.status, "ok (script_only)");
+      assert.equal(hitRun.detail, "new game: Nothing Is Forever");
+      assert.equal(hitRun.session_id, undefined, "script_only runs have no chat");
+
+      // An agent run links its chat and keeps the reply as the detail.
+      const chatty = scheduler.create({
+        name: "Chatty",
+        schedule: "0 9 * * *",
+        prompt: "Say hello",
+        deliver_push: false,
+      });
+      await scheduler.runNow(chatty.id);
+      const chatRun = scheduler.listRuns(chatty.id)[0];
+      assert.equal(chatRun.status, "ok");
+      assert.equal(chatRun.session_id, "s-1");
+      assert.equal(chatRun.detail, "All good.");
+
+      // An email poll without credentials fails into the log rather than nowhere.
+      const mail = scheduler.create({
+        name: "Inbox watch",
+        prompt: "Summarise new mail",
+        trigger_type: "email",
+        trigger_config: { host: "imap.example.test", username: "fede", mailbox: "INBOX", interval_seconds: 60 },
+      });
+      await scheduler.checkNow(mail.id);
+      const mailRun = scheduler.listRuns(mail.id)[0];
+      assert.equal(mailRun.status, "error: missing IMAP credentials");
+      assert.equal(mailRun.source, "email");
+
+      // A poll check that finds nothing leaves a row too, with its trigger named.
+      const poll = scheduler.create({
+        name: "Poll",
+        prompt: "",
+        script_only: true,
+        trigger_type: "command_watch",
+        trigger_config: { command: "true", match: "non_empty" },
+        deliver_push: false,
+      });
+      await scheduler.checkNow(poll.id);
+      const pollRun = scheduler.listRuns(poll.id)[0];
+      assert.equal(pollRun.status, "skipped (no output)");
+      assert.equal(pollRun.source, "command_watch");
+
+      // The newest run comes first, and old rows fall off the end of the log.
+      for (let i = 0; i < 205; i++) {
+        await scheduler.runNow(quiet.id);
+      }
+      const trimmed = scheduler.listRuns(quiet.id, 500);
+      assert.equal(trimmed.length, 200, "run log keeps the newest 200 rows per automation");
+      assert.ok(
+        trimmed.every((row, i) => i === 0 || row.started_at <= (trimmed[i - 1]?.started_at ?? Infinity)),
+        "run history is newest first",
+      );
+      assert.equal(scheduler.get(quiet.id)?.run_count, 200);
+
+      // Deleting the automation drops its history.
+      scheduler.delete(quiet.id);
+      assert.equal(scheduler.listRuns(quiet.id).length, 0);
       scheduler.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });

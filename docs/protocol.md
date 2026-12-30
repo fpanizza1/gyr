@@ -75,7 +75,8 @@ Server → Client live events (notifications, no `id`):
 - `cron.list` `{}` → `{ jobs: CronJob[] }`
 - `cron.create` `{ name: string, schedule: string, prompt: string, check_cmd?: string, deliver_push?: boolean, model?: ModelRef }` → `{ job: CronJob }`
 - `cron.update` `{ id: string, enabled?: boolean, name?: string, schedule?: string, prompt?: string, check_cmd?: string, deliver_push?: boolean }` → `{ job: CronJob }`
-- `cron.run` `{ id: string }` → `{ session_id: string }`
+- `cron.run` `{ id: string }` → `{ session_id: string, skipped: boolean, reply: string }`
+- `cron.runs` `{ id: string, limit?: number }` → `{ runs: CronRun[] }`, newest first, at most 200 rows kept per automation. A `CronRun` is `{ id, job_id, started_at, status, detail?, session_id?, source? }`: `status` is `ok`, `ok (script_only)`, `skipped (…)`, `baseline`, or `error: …`; `detail` holds the run output (or the reply of an agent run, clipped); `session_id` links the run chat when one exists; `source` names the trigger (`schedule`, `manual`, `webhook`, `event`, `http_watch`, `command_watch`, `file_watch`, `email`). Every `CronJob` carries `run_count`. Older servers answer with an unknown-method error, so fall back to run chats.
 - `cron.delete` `{ id: string }` → `{ ok: true }`
 
 #### Skills & Memory

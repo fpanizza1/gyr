@@ -32,6 +32,10 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("search", search),
     ("rename", rename),
     ("cron", cron),
+    ("cron-history", |s| {
+        script_only_history(s);
+        s.cron_history_job = Some("7f8bc0c613f2".into());
+    }),
     ("skills", skills),
     ("progress", progress),
     ("attach", attach),
@@ -516,6 +520,54 @@ fn cron(s: &mut State) {
     s.h.sessions.push(row("c7", "[IMPORTANT: You are running as a scheduled cron job. There is no user present", 4));
     s.workspace.planning = true;
     s.workspace.idea = rune::TextEdit::new("Remind me to water the plants on Tuesdays and Fridays at 7 pm");
+}
+
+/// The f95 watchdog as the server reports it: a script-only task whose only run chats are the
+/// two archived ones from before the task stopped waking an agent (real payloads, 2026-12-30).
+fn script_only_history(s: &mut State) {
+    // The f95 watchdog as the server reports it: a script-only task whose only run chats are the
+    // two archived ones from before the task stopped waking an agent (real payloads, 2026-12-30).
+    s.cfg.url = "http://homelab.lan:9130".into();
+    s.h.on_inbound(Inbound::Connected);
+    reply(s, 1, json!({"providers": [], "default": {"provider": "anthropic", "modelId": "claude-sonnet-5-5"}}));
+    reply(s, 2, json!({"sessions": []}));
+    let archived_id = s.h.last_id(); // session.list archived=true (sent after the first list reply)
+    reply(s, archived_id, json!({"sessions": [
+        {"id": "5671", "title": "Cron: f95 games watch", "preview": "Watchdog fixed and verified. It runs daily at 09:00 Uruguay time without an LLM.", "archived": true, "created_at": 1_798_027_200_120i64, "updated_at": 1_798_139_521_982i64},
+        {"id": "2219", "title": "Cron: f95 games watch", "preview": "[SILENT]", "archived": true, "created_at": 1_797_940_800_037i64, "updated_at": 1_797_940_855_234i64}
+    ]}));
+    reply(s, 4, json!({"projects": []}));
+    reply(s, 3, json!({"jobs": []}));
+    s.open_cron();
+    let jobs_id = s.h.last_id();
+    reply(s, jobs_id, json!({"jobs": [{
+        "id": "7f8bc0c613f2",
+        "name": "f95 games watch",
+        "schedule": "0 9 * * *",
+        "trigger_type": "schedule",
+        "trigger_summary": "Daily at 09:00",
+        "prompt": "Script-only watchdog. The script is the job.",
+        "deliver_push": true,
+        "enabled": true,
+        "script_only": true,
+        "last_run_at": "2026-12-30T12:00:00Z",
+        "last_status": "ok (script_only)",
+        "run_count": 1
+    }]}));
+    s.workspace.planning = false;
+    // Opening the history asks for the run log: one run today (the hit the state file already held),
+    // next to the two archived run chats from before the task became script-only.
+    s.cron_history_job = Some("7f8bc0c613f2".into());
+    s.h.cron_runs("7f8bc0c613f2");
+    let runs_id = s.h.last_id();
+    reply(s, runs_id, json!({"runs": [{
+        "id": 1,
+        "job_id": "7f8bc0c613f2",
+        "started_at": 1_798_643_493_044i64,
+        "status": "ok (script_only)",
+        "detail": "f95 top 20 (ntr/swinging) has 1 new game(s):\n\n#20 Nothing Is Forever [v0.8.3] [MrSilverLust] — 4.5 stars, 198 reviews, tags: ntr, swinging\nhttps://f95zone.to/threads/nothing-is-forever-v0-8-3-mrsilverlust.87506/",
+        "source": "manual"
+    }]}));
 }
 
 fn skills(s: &mut State) {
@@ -2238,6 +2290,43 @@ mod tests {
 
     fn text_shown(rt: &Runtime<State>, needle: &str) -> bool {
         rt.elements().into_iter().any(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains(needle)))
+    }
+
+    #[test]
+    fn script_only_runs_and_older_run_chats_share_the_history_view() {
+        let texts = |rt: &Runtime<State>| -> Vec<String> {
+            rt.elements().into_iter().filter(|e| !e.exiting).filter_map(|e| e.text).collect()
+        };
+        let mut rt = phone_on(script_only_history);
+
+        // The view merges the logged run with the run chats the log does not know: 3 rows, the
+        // newest first, and the logged one carries the script output the push showed.
+        let mut rows: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.key)
+            .filter(|k| k.starts_with("cron-hist-run/"))
+            .collect();
+        rows.sort();
+        assert_eq!(
+            rows,
+            ["cron-hist-run/0", "cron-hist-run/2219", "cron-hist-run/5671"],
+            "rows: {:?}",
+            texts(&rt)
+        );
+        assert!(text_shown(&rt, "Nothing Is Forever"), "logged run detail: {:?}", texts(&rt));
+        assert!(text_shown(&rt, "ok (script_only)"), "logged run status: {:?}", texts(&rt));
+        assert!(text_shown(&rt, "Watchdog fixed and verified"), "older run chat preview: {:?}", texts(&rt));
+        assert!(text_shown(&rt, "3 of 3 runs"), "footer: {:?}", texts(&rt));
+
+        // Closing the view shows the card, which counts the run log (one run today), not the two
+        // older run chats.
+        rt.update(|s, _| s.cron_history_job = None);
+        settle(&mut rt);
+        let seen = texts(&rt);
+        assert!(seen.iter().any(|t| t == "History (1)"), "card labels: {seen:?}");
+        assert!(!seen.iter().any(|t| t == "History (3)"), "run chats do not inflate the count: {seen:?}");
     }
 
     #[test]

@@ -103,6 +103,8 @@ export interface CronJob {
   cooldown_seconds?: number;
   webhook_url?: string;
   webhook_secret?: string;
+  /** Rows in this automation's run history (`cron.runs`). */
+  run_count?: number;
 }
 
 export type ProjectStatus = "active" | "paused" | "completed" | "archived";

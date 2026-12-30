@@ -1053,12 +1053,24 @@ export class GyrRuntime {
     return level;
   }
 
+  /** Resolve the effort for a new session, falling back to GYR_DEFAULT_EFFORT when the caller omits it. */
+  #resolveDefaultEffort(ref: ModelRef | undefined, effort: string | null | undefined): ModelThinkingLevel {
+    if (effort !== undefined) return this.#resolveEffort(ref, effort);
+    const configured = this.config.defaultEffort;
+    if (!configured) return "off";
+    try {
+      return this.#resolveEffort(ref, configured);
+    } catch {
+      return "off";
+    }
+  }
+
   async createSession(opts?: { title?: string; provider?: string; model?: string; effort?: string | null }): Promise<SessionSummary> {
     const modelRef =
       opts?.provider && opts?.model
         ? { provider: opts.provider, modelId: opts.model }
         : this.#defaultModel;
-    const effort = this.#resolveEffort(modelRef, opts?.effort ?? null);
+    const effort = this.#resolveDefaultEffort(modelRef, opts?.effort);
 
     const conv = await this.harness.createConversation(
       {

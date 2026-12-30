@@ -3602,7 +3602,9 @@ fn cron_card(s: &State, job: &hermes::CronJob, runs: &[&hermes::SessionRow], k: 
     let enabled = job.enabled;
     let delivers_here = job.deliver.split(',').any(|d| d.trim().eq_ignore_ascii_case(hermes::DELIVER_HERE));
     let confirming = s.confirm_delete.as_deref() == Some(job.id.as_str());
-    let hist_label = if runs.is_empty() { "History".to_owned() } else { format!("History ({})", runs.len()) };
+    // The run log knows every run; an older server only leaves a chat for the runs that woke an agent.
+    let history_count = if job.run_count > 0 { job.run_count as usize } else { runs.len() };
+    let hist_label = if history_count == 0 { "History".to_owned() } else { format!("History ({history_count})") };
     let mut actions = row().w_full().gap(4.0).center_y().flex_wrap().child(
         Button::new(hist_label)
             .variant(ButtonVariant::Ghost)
@@ -3611,6 +3613,7 @@ fn cron_card(s: &State, job: &hermes::CronJob, runs: &[&hermes::SessionRow], k: 
             .on_press(move |s: &mut State| {
                 s.cron_history_job = Some(id_hist.clone());
                 s.cron_history_date = CronHistoryDate::All;
+                s.h.cron_runs(&id_hist);
             })
             .build(k)
             .key(format!("cron-history/{}", job.id)),
@@ -3702,25 +3705,139 @@ fn cron_history_matches_date(started_at: f64, filter: CronHistoryDate) -> bool {
     }
 }
 
+/// One row of the history view: a logged run, or a run chat the log does not know.
+enum HistoryEntry<'a> {
+    Run(&'a hermes::CronRun),
+    Chat(&'a hermes::SessionRow),
+}
+
+impl HistoryEntry<'_> {
+    fn started_at(&self) -> f64 {
+        match self {
+            HistoryEntry::Run(r) => r.started_at,
+            HistoryEntry::Chat(r) => r.started_at,
+        }
+    }
+}
+
+/// One run of the run log (`cron.runs`): when, how it ended, and what it produced.
+fn cron_run_row(s: &State, run: &hermes::CronRun, i: usize, k: &Kit) -> El {
+    let c = &k.c;
+    let when_label = Some(when(run.started_at))
+        .filter(|w| !w.is_empty())
+        .unwrap_or_else(|| "Run".into());
+    let status = run.status.trim();
+    let mut head = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(text(when_label).font(k.ty.ui_medium).color(c.text_base));
+    if status != "ok" {
+        let colour = if status.starts_with("error") { c.danger.fg } else { c.text_faint };
+        head = head.child(text(status.to_owned()).font(k.ty.small).color(colour));
+    }
+    if run.session_id.as_deref().is_some_and(|id| s.h.chats.get(id).is_some_and(|ch| ch.unread)) {
+        head = head.child(el().size(6.0, 6.0).radius(3.0).fill(c.info.icon));
+    }
+    let mut item = col().w_full().gap(2.0).child(head);
+    let detail = run.detail.trim();
+    if !detail.is_empty() {
+        // A script's whole output can be long: the row keeps the first lines.
+        let preview: String = detail.chars().take(400).collect();
+        let preview = if detail.chars().count() > 400 { format!("{preview}…") } else { preview };
+        item = item.child(text(preview).font(k.ty.small).color(c.text_muted).wrap_anywhere());
+    }
+    let mut card = el().w_full().px(12.0).py(10.0).radius(8.0).fill(c.layer_01);
+    if let Some(id) = run.session_id.clone() {
+        card = card
+            .hover(c.layer_02)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut State| {
+                s.cron_history_job = None;
+                s.open(Some(id.clone()));
+            });
+    }
+    let help = if run.source.trim().is_empty() {
+        run.status.clone()
+    } else {
+        format!("{} · started by {}", run.status, run.source.trim())
+    };
+    card.child(item).help(help).key(format!("cron-hist-run/{i}"))
+}
+
+/// Run chats of one automation: the fallback history on a server without a run log.
+fn cron_run_chats<'a>(s: &'a State, job: &hermes::CronJob) -> Vec<&'a hermes::SessionRow> {
+    s.h
+        .sessions
+        .iter()
+        .chain(s.h.archived_sessions.iter())
+        .filter(|r| is_cron(r) && !is_empty_chat(s, r) && run_of(r, job))
+        .collect()
+}
+
+/// One run chat: when it ran, and its reply preview.
+fn cron_chat_row(s: &State, r: &hermes::SessionRow, k: &Kit) -> El {
+    let c = &k.c;
+    let when_label = Some(when(r.started_at))
+        .filter(|w| !w.is_empty())
+        .unwrap_or_else(|| "Run".into());
+    let preview = r.preview.trim();
+    let id = r.id.clone();
+    let unread = s.h.chats.get(&r.id).is_some_and(|ch| ch.unread);
+    let mut head = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(text(when_label).font(k.ty.ui_medium).color(c.text_base));
+    if unread {
+        head = head.child(el().size(6.0, 6.0).radius(3.0).fill(c.info.icon));
+    }
+    let mut item = col().w_full().gap(2.0).child(head);
+    if !preview.is_empty() {
+        item = item.child(text(preview.to_owned()).font(k.ty.small).color(c.text_muted).wrap_anywhere());
+    }
+    el()
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .radius(8.0)
+        .fill(c.layer_01)
+        .hover(c.layer_02)
+        .on_press(move |s: &mut State| {
+            s.cron_history_job = None;
+            s.open(Some(id.clone()));
+        })
+        .child(item)
+        .key(format!("cron-hist-run/{}", r.id))
+}
+
 fn cron_history_page(s: &State, k: &Kit) -> Option<El> {
     let job_id = s.cron_history_job.as_deref()?;
     let job = s.h.cron.jobs.iter().find(|j| j.id == job_id)?;
     let c = &k.c;
     let title = if job.name.trim().is_empty() { job.id.clone() } else { job.name.clone() };
 
-    let all_runs: Vec<&hermes::SessionRow> = s
-        .h
-        .sessions
-        .iter()
-        .chain(s.h.archived_sessions.iter())
-        .filter(|r| is_cron(r) && !is_empty_chat(s, r) && run_of(r, job))
-        .collect();
-    let total = all_runs.len();
-    let filtered: Vec<&hermes::SessionRow> = all_runs
+    // A server with a run log answers `cron.runs` with every run, including script-only jobs that
+    // never wake an agent. An older server only leaves a chat behind for the runs it did wake.
+    let log = s.h.cron_runs.get(job_id).filter(|l| l.loaded && !l.unavailable);
+    let linked: std::collections::HashSet<&str> = log
+        .map(|l| l.runs.iter().filter_map(|r| r.session_id.as_deref()).collect())
+        .unwrap_or_default();
+    // Run chats with no log row are runs from before the server kept a log.
+    let older: Vec<&hermes::SessionRow> = cron_run_chats(s, job)
         .into_iter()
-        .filter(|r| cron_history_matches_date(r.started_at, s.cron_history_date))
+        .filter(|r| !linked.contains(r.id.as_str()))
         .collect();
-    let shown = filtered.len();
+    let total = log.map_or(0, |l| l.runs.len()) + older.len();
+
+    let mut entries: Vec<HistoryEntry> = Vec::new();
+    if let Some(l) = log {
+        entries.extend(l.runs.iter().map(HistoryEntry::Run));
+    }
+    entries.extend(older.into_iter().map(HistoryEntry::Chat));
+    entries.retain(|e| cron_history_matches_date(e.started_at(), s.cron_history_date));
+    entries.sort_by(|a, b| b.started_at().total_cmp(&a.started_at()));
+    let shown = entries.len();
 
     let date_idx = match s.cron_history_date {
         CronHistoryDate::All => 0,
@@ -3739,7 +3856,7 @@ fn cron_history_page(s: &State, k: &Kit) -> Option<El> {
         .key("cron-history-date");
 
     let mut list = col().w_full().gap(6.0);
-    if filtered.is_empty() {
+    if shown == 0 {
         list = list.child(
             col()
                 .w_full()
@@ -3748,40 +3865,11 @@ fn cron_history_page(s: &State, k: &Kit) -> Option<El> {
                 .child(text("No runs in this date range").font(k.ty.body).color(c.text_muted)),
         );
     } else {
-        for r in &filtered {
-            let when_label = Some(when(r.started_at))
-                .filter(|w| !w.is_empty())
-                .unwrap_or_else(|| "Run".into());
-            let preview = r.preview.trim();
-            let id = r.id.clone();
-            let unread = s.h.chats.get(&r.id).is_some_and(|ch| ch.unread);
-            let mut head = row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(text(when_label).font(k.ty.ui_medium).color(c.text_base));
-            if unread {
-                head = head.child(el().size(6.0, 6.0).radius(3.0).fill(c.info.icon));
-            }
-            let mut item = col().w_full().gap(2.0).child(head);
-            if !preview.is_empty() {
-                item = item.child(text(preview.to_owned()).font(k.ty.small).color(c.text_muted).wrap_anywhere());
-            }
-            list = list.child(
-                el()
-                    .w_full()
-                    .px(12.0)
-                    .py(10.0)
-                    .radius(8.0)
-                    .fill(c.layer_01)
-                    .hover(c.layer_02)
-                    .on_press(move |s: &mut State| {
-                        s.cron_history_job = None;
-                        s.open(Some(id.clone()));
-                    })
-                    .child(item)
-                    .key(format!("cron-hist-run/{}", r.id)),
-            );
+        for (i, entry) in entries.iter().enumerate() {
+            list = list.child(match entry {
+                HistoryEntry::Run(run) => cron_run_row(s, run, i, k),
+                HistoryEntry::Chat(row) => cron_chat_row(s, row, k),
+            });
         }
     }
 
